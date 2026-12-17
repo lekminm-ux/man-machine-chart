@@ -73,7 +73,7 @@ export async function loadDatabaseFromCloud(): Promise<CloudLoadResult> {
     // this browser's own past session) is stale and must go back through the
     // lazy `_loaded: false` path rather than being presented as confirmed
     // Cloud content.
-    const mergedFiles = visibleFiles.map(cloudFile => {
+    const mergedFiles = (await Promise.all(visibleFiles.map(async cloudFile => {
       const localFile = local.files?.find(f => f.id === cloudFile.id) as (ChartFile & { _loaded?: boolean; _unconfirmed?: boolean }) | undefined;
       // A local file marked _unconfirmed (its last save's read-back never
       // proved the write, or hasn't been retried) must never be trusted as
@@ -88,7 +88,23 @@ export async function loadDatabaseFromCloud(): Promise<CloudLoadResult> {
         return { ...localFile, _loaded: false };
       }
       if (localFile && localFile._loaded !== false && localFile.updatedAt === cloudFile.updatedAt) {
-        return localFile;
+        if (cloudFile.lockedAt !== undefined) {
+          if (localFile.lockedAt !== cloudFile.lockedAt) {
+            return { ...localFile, lockedAt: cloudFile.lockedAt };
+          }
+          return localFile;
+        }
+        const detail = await loadFileFromCloud(cloudFile.id);
+        if (detail.ok && detail.file.id === cloudFile.id && detail.file.updatedAt === cloudFile.updatedAt) {
+          return { ...localFile, lockedAt: detail.file.lockedAt };
+        }
+        return {
+          ...cloudFile,
+          header: { processName: '', partNumber: '', partName: '', model: '', moldNo: '', cycleTime: 60, issueDate: '', revNo: 'A', preparedBy: '', approvedBy: '' },
+          steps: [],
+          layoutDiagram: { elements: [], connections: [] },
+          _loaded: false,
+        };
       }
       return {
         ...cloudFile,
@@ -97,7 +113,7 @@ export async function loadDatabaseFromCloud(): Promise<CloudLoadResult> {
         layoutDiagram: { elements: [], connections: [] },
         _loaded: false,
       };
-    }) as (ChartFile & { _loaded: boolean })[];
+    }))) as (ChartFile & { _loaded: boolean })[];
 
     // Local files/folders absent from Cloud's own list are unconfirmed by
     // definition — never synced, or created while Cloud was unavailable.
@@ -258,6 +274,64 @@ export async function saveFileCloud(file: ChartFile, updatedAt: string): Promise
       return { ok: false, error: 'save did not return an explicit confirmed response' };
     }
     return { ok: true, id: file.id, updatedAt: res.updatedAt };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type MoveFileResult =
+  | { ok: true; id: string; updatedAt: string }
+  | { ok: false; error: string; locked?: boolean };
+
+export async function moveFileCloud(
+  id: string,
+  folderId: string,
+  updatedAt: string,
+): Promise<MoveFileResult> {
+  try {
+    const res = await fetch('/api/files', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      // Send metadata only so moving an unopened (_loaded:false) chart
+      // never overwrites stored chart content or name.
+      body: JSON.stringify({ id, folderId, updatedAt }),
+    });
+    const rawText = await res.text();
+    type MoveApiResponse = { success?: boolean; id?: string; updatedAt?: string; error?: string; locked?: boolean };
+    let parsed: MoveApiResponse | null = null;
+    try {
+      parsed = rawText ? (JSON.parse(rawText) as MoveApiResponse) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (!res.ok) {
+      if (res.status === 409 && parsed?.locked === true) {
+        return {
+          ok: false,
+          error: parsed.error || 'This revision is locked — open a new revision before moving this chart.',
+          locked: true,
+        };
+      }
+      return {
+        ok: false,
+        error: parsed?.error
+          ? `API /api/files → ${res.status}: ${parsed.error}`
+          : `API /api/files → ${res.status}: ${rawText}`,
+      };
+    }
+
+    if (
+      !parsed ||
+      parsed.success !== true ||
+      parsed.id !== id ||
+      typeof parsed.updatedAt !== 'string' ||
+      parsed.updatedAt.length === 0
+    ) {
+      return { ok: false, error: 'move did not return an explicit confirmed response' };
+    }
+
+    return { ok: true, id, updatedAt: parsed.updatedAt };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

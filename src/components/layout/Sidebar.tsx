@@ -17,9 +17,9 @@ function getLevelColor(level: number) {
 
 type ContextTarget = { type: 'folder'; id: string } | { type: 'file'; id: string } | null;
 
-// Moving remains gated pending the shared login/authorization design. The
-// current owner-approved trash action is available to all app visitors; this
-// confirmation is an accident guard, not an identity or permission check.
+// Moving folders remains gated pending the shared login/authorization design.
+// Moving charts and Trash are available to current app visitors; these
+// confirmations are accident guards, not identity or permission checks.
 function denyDestructiveAction(actionName: string): void {
   alert(`${actionName} is not available yet — it requires server-side authorization, which has not shipped. This is a safety gate, not an error.`);
 }
@@ -58,6 +58,7 @@ export default function Sidebar() {
   const createFile    = useChartStore(s => s.createFile);
   const openFile      = useChartStore(s => s.openFile);
   const renameFile    = useChartStore(s => s.renameFile);
+  const moveFile      = useChartStore(s => s.moveFile);
   const duplicateFile = useChartStore(s => s.duplicateFile);
   const deleteFile = useChartStore(s => s.deleteFile);
   const deleteFolder = useChartStore(s => s.deleteFolder);
@@ -65,6 +66,8 @@ export default function Sidebar() {
   const acknowledgeTrashWarning = useChartStore(s => s.acknowledgeTrashWarning);
   const trashEntries = useChartStore(s => s.trashEntries);
   const trashMessage = useChartStore(s => s.trashMessage);
+  const moveMessage = useChartStore(s => s.moveMessage);
+  const clearMoveMessage = useChartStore(s => s.clearMoveMessage);
   const setActiveModule = useChartStore(s => s.setActiveModule);
   const activeModule = useChartStore(s => s.activeModule);
 
@@ -79,6 +82,7 @@ export default function Sidebar() {
   const [newFileName, setNewFileName]           = useState('');
 
   const [movingTarget, setMovingTarget]         = useState<ContextTarget>(null);
+  const [movingBusy, setMovingBusy]             = useState(false);
   const [openMenuFileId, setOpenMenuFileId]     = useState<string | null>(null);
   const [copyingFileId, setCopyingFileId]       = useState<string | null>(null);
   const [trashOpen, setTrashOpen]                 = useState(false);
@@ -104,6 +108,7 @@ export default function Sidebar() {
     if (!cloudReady) {
       if (openMenuFileId !== null) setOpenMenuFileId(null);
       if (copyingFileId !== null) setCopyingFileId(null);
+      if (movingTarget !== null) setMovingTarget(null);
     }
   }
 
@@ -205,14 +210,36 @@ export default function Sidebar() {
     setRenaming(null);
   };
 
-  const submitMove = () => {
+  const submitMove = async (targetFolderId?: string) => {
     if (!movingTarget) return;
-    // Moving is a hierarchy change — denied until server-side authorization
-    // ships (Phase 0B). The cycle/self-parent checks this used to run
-    // client-side now live server-side in functions/api/folders.js, which is
-    // the authoritative check regardless of what the UI allows.
-    denyDestructiveAction(movingTarget.type === 'folder' ? 'Moving folders' : 'Moving charts');
-    setMovingTarget(null);
+    if (movingTarget.type === 'folder') {
+      // Moving folders is a hierarchy change — denied until server-side
+      // authorization ships.
+      denyDestructiveAction('Moving folders');
+      setMovingTarget(null);
+      return;
+    }
+    if (!cloudReady || !targetFolderId || movingBusy) return;
+    const movingFile = files.find(f => f.id === movingTarget.id);
+    const targetFolder = folders.find(f => f.id === targetFolderId);
+    if (!movingFile || !targetFolder) {
+      setMovingTarget(null);
+      return;
+    }
+    if (movingFile.folderId === targetFolderId) {
+      setMovingTarget(null);
+      return;
+    }
+    if (!window.confirm(`Move chart "${movingFile.name}" to folder "${targetFolder.name}"?`)) {
+      return;
+    }
+    setMovingBusy(true);
+    try {
+      await moveFile(movingFile.id, targetFolderId);
+      setMovingTarget(null);
+    } finally {
+      setMovingBusy(false);
+    }
   };
 
   // Helper to render tree nodes recursively
@@ -220,7 +247,13 @@ export default function Sidebar() {
     const childFolders = folders.filter(f => f.parentId === folder.id);
     const childFiles = filesInFolder(folder.id);
     const indent = level * 16;
-    const isMovingHere = movingTarget !== null && movingTarget.id !== folder.id;
+    const folderStatus = folder as ChartFolder & { _unsynced?: boolean; _unconfirmed?: boolean };
+    const movingFile = movingTarget?.type === 'file' ? files.find(f => f.id === movingTarget.id) : null;
+    const isMovingHere = movingTarget?.type === 'folder'
+      ? movingTarget.id !== folder.id
+      : movingTarget?.type === 'file'
+        ? Boolean(cloudReady && movingFile && movingFile.folderId !== folder.id && !folderStatus._unsynced && !folderStatus._unconfirmed)
+        : false;
 
     return (
       <div key={folder.id} className="mb-0.5">
@@ -259,8 +292,9 @@ export default function Sidebar() {
           {/* Action buttons */}
           {isMovingHere ? (
             <button
-              onClick={e => { e.stopPropagation(); submitMove(); }}
-              className="text-green-400 hover:text-green-300 bg-green-900/30 hover:bg-green-800/50 text-[10px] px-2 py-0.5 rounded border border-green-700/50 transition-colors"
+              onClick={e => { e.stopPropagation(); void submitMove(folder.id); }}
+              disabled={movingBusy}
+              className="text-green-400 hover:text-green-300 bg-green-900/30 hover:bg-green-800/50 text-[10px] px-2 py-0.5 rounded border border-green-700/50 transition-colors disabled:opacity-50"
             >
               Move Here
             </button>
@@ -424,6 +458,20 @@ export default function Sidebar() {
       {!cloudReady && (
         <div className="px-3 py-2 bg-amber-50 border-b border-amber-200 text-amber-800 text-[11px] leading-snug">
           <b>⚠ Cloud unavailable.</b> Showing cached data — changes and Trash are unavailable until reconnected.
+        </div>
+      )}
+
+      {moveMessage && (
+        <div className="px-3 py-2 bg-red-50 border-b border-red-200 text-red-700 text-[11px] leading-snug flex items-start justify-between gap-2" role="alert">
+          <span>{moveMessage}</span>
+          <button
+            type="button"
+            onClick={() => clearMoveMessage()}
+            className="text-red-700 hover:text-red-900 font-bold flex-shrink-0"
+            aria-label="Dismiss move error"
+          >
+            ✕
+          </button>
         </div>
       )}
 

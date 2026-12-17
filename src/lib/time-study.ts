@@ -15,6 +15,7 @@
 // operator totals.
 // ============================================================
 
+import { ALL_WORKERS } from '@/types';
 import type {
   ChartStep,
   OperatorType,
@@ -103,6 +104,218 @@ export function moveRowToOperator(
   return {
     ...study,
     rows: study.rows.map(item => item.id === rowId ? { ...item, operator: newOperator } : item),
+  };
+}
+
+export interface PlanYamazumiInsertionRequest {
+  rowId: string;
+  targetOperator: OperatorType;
+  insertion: {
+    position: 'before' | 'after' | 'head' | 'tail';
+    anchorRowId?: string;
+  };
+}
+
+export type PlanYamazumiInsertionResult =
+  | { ok: true; study: TimeStudy; changed: boolean; anchorRowId?: string }
+  | { ok: false; error: string };
+
+/**
+ * Pure helper to plan a Yamazumi row insertion (Module 1 reorder/reassign candidate).
+ */
+export function planYamazumiInsertion(
+  study: TimeStudy,
+  request: PlanYamazumiInsertionRequest
+): PlanYamazumiInsertionResult {
+  if (!study || !Array.isArray(study.rows)) {
+    return { ok: false, error: 'Invalid study: rows array is required' };
+  }
+
+  if (
+    study.rows.some(
+      r => !r || typeof r !== 'object' || typeof r.id !== 'string' || typeof r.operator !== 'string'
+    )
+  ) {
+    return { ok: false, error: 'Invalid study: rows contain null or malformed row entries' };
+  }
+
+  if (
+    !request ||
+    typeof request.rowId !== 'string' ||
+    !request.targetOperator ||
+    !request.insertion ||
+    !['before', 'after', 'head', 'tail'].includes(request.insertion.position)
+  ) {
+    return { ok: false, error: 'Invalid plan insertion request' };
+  }
+
+  const { rowId, targetOperator, insertion } = request;
+  const { position, anchorRowId } = insertion;
+
+  const isEligibleWorker = (op: unknown): boolean => {
+    if (typeof op !== 'string' || op === 'Auto M/C') {
+      return false;
+    }
+    return !ALL_WORKERS || ALL_WORKERS.some(w => w === op);
+  };
+
+  if (!isEligibleWorker(targetOperator)) {
+    return { ok: false, error: `Invalid or ineligible target operator: ${targetOperator}` };
+  }
+
+  const matchingSourceRows = study.rows.filter(r => r.id === rowId);
+  if (matchingSourceRows.length !== 1) {
+    return {
+      ok: false,
+      error: matchingSourceRows.length === 0
+        ? `Source row not found: ${rowId}`
+        : `Ambiguous source row: multiple rows found with id ${rowId}`,
+    };
+  }
+
+  const sourceRow = matchingSourceRows[0];
+  if (isMachineRow(sourceRow)) {
+    return { ok: false, error: `Source row cannot be a machine row: ${rowId}` };
+  }
+
+  if (!isEligibleWorker(sourceRow.operator)) {
+    return { ok: false, error: `Invalid or ineligible source operator: ${sourceRow.operator}` };
+  }
+
+  const targetWorkerRowsExcludingSource = study.rows.filter(
+    r => r.operator === targetOperator && !isMachineRow(r) && r.id !== rowId
+  );
+
+  let resolvedAnchorId: string | undefined;
+
+  if (position === 'head' || position === 'tail') {
+    if (targetWorkerRowsExcludingSource.length === 0) {
+      if (anchorRowId) {
+        return { ok: false, error: 'anchorRowId must not be provided when target worker has no rows' };
+      }
+      resolvedAnchorId = undefined;
+    } else {
+      const boundaryRow =
+        position === 'head'
+          ? targetWorkerRowsExcludingSource[0]
+          : targetWorkerRowsExcludingSource[targetWorkerRowsExcludingSource.length - 1];
+
+      const matchingBoundaryRows = study.rows.filter(r => r.id === boundaryRow.id);
+      if (matchingBoundaryRows.length !== 1) {
+        return {
+          ok: false,
+          error: `Ambiguous anchor row: multiple rows found with id ${boundaryRow.id}`,
+        };
+      }
+
+      resolvedAnchorId = boundaryRow.id;
+
+      if (anchorRowId && anchorRowId !== resolvedAnchorId) {
+        return {
+          ok: false,
+          error: `Conflicting anchorRowId ${anchorRowId}; expected ${resolvedAnchorId} for position ${position}`,
+        };
+      }
+    }
+  } else {
+    if (!anchorRowId) {
+      return { ok: false, error: `Position '${position}' requires anchorRowId` };
+    }
+
+    if (anchorRowId === rowId) {
+      if (targetOperator !== sourceRow.operator) {
+        return {
+          ok: false,
+          error: `Anchor row ${anchorRowId} must belong to target operator ${targetOperator} and cannot be machine`,
+        };
+      }
+      resolvedAnchorId = anchorRowId;
+    } else {
+      const matchingAnchorRows = study.rows.filter(r => r.id === anchorRowId);
+      if (matchingAnchorRows.length !== 1) {
+        return {
+          ok: false,
+          error: matchingAnchorRows.length === 0
+            ? `Anchor row not found: ${anchorRowId}`
+            : `Ambiguous anchor row: multiple rows found with id ${anchorRowId}`,
+        };
+      }
+
+      const anchorRow = matchingAnchorRows[0];
+      if (anchorRow.operator !== targetOperator || isMachineRow(anchorRow)) {
+        return {
+          ok: false,
+          error: `Anchor row ${anchorRowId} must belong to target operator ${targetOperator} and cannot be machine`,
+        };
+      }
+
+      resolvedAnchorId = anchorRowId;
+    }
+  }
+
+  if (sourceRow.operator === targetOperator) {
+    if (anchorRowId && anchorRowId === rowId) {
+      return { ok: true, study, changed: false, anchorRowId };
+    }
+    if (targetWorkerRowsExcludingSource.length === 0) {
+      return { ok: true, study, changed: false, anchorRowId: resolvedAnchorId };
+    }
+  }
+
+  const rowsWithoutSource = study.rows.filter(r => r.id !== rowId);
+  const updatedSourceRow =
+    sourceRow.operator === targetOperator
+      ? sourceRow
+      : { ...sourceRow, operator: targetOperator };
+
+  let newRows: TimeStudyRow[];
+  if (!resolvedAnchorId) {
+    newRows = [...rowsWithoutSource, updatedSourceRow];
+  } else {
+    const anchorIndex = rowsWithoutSource.findIndex(r => r.id === resolvedAnchorId);
+    if (anchorIndex === -1) {
+      return { ok: false, error: `Failed to locate resolved anchor row ${resolvedAnchorId} in array` };
+    }
+
+    if (position === 'before' || position === 'head') {
+      newRows = [
+        ...rowsWithoutSource.slice(0, anchorIndex),
+        updatedSourceRow,
+        ...rowsWithoutSource.slice(anchorIndex),
+      ];
+    } else {
+      newRows = [
+        ...rowsWithoutSource.slice(0, anchorIndex + 1),
+        updatedSourceRow,
+        ...rowsWithoutSource.slice(anchorIndex + 1),
+      ];
+    }
+  }
+
+  const isUnchanged =
+    newRows.length === study.rows.length &&
+    newRows.every(
+      (row, idx) =>
+        row.id === study.rows[idx].id && row.operator === study.rows[idx].operator
+    );
+
+  if (isUnchanged) {
+    return { ok: true, study, changed: false, anchorRowId: resolvedAnchorId };
+  }
+
+  const renumberedRows = newRows.map((row, idx) => {
+    const nextSeq = idx + 1;
+    return row.seq === nextSeq ? row : { ...row, seq: nextSeq };
+  });
+
+  return {
+    ok: true,
+    study: {
+      ...study,
+      rows: renumberedRows,
+    },
+    changed: true,
+    anchorRowId: resolvedAnchorId,
   };
 }
 
@@ -324,3 +537,126 @@ export function parsePastedGrid(text: string): (number | null)[][] {
       })
     );
 }
+
+export interface M4RelationValidationResult {
+  valid: boolean;
+  ok: boolean;
+  errors: string[];
+}
+
+export function validateTimeStudyM4Links(
+  fileIdOrRows: string | TimeStudyRow[] | { fileId?: string; rows?: TimeStudyRow[]; steps?: ChartStep[] },
+  rowsOrSteps?: TimeStudyRow[] | ChartStep[],
+  stepsOrFileId?: ChartStep[] | string
+): M4RelationValidationResult {
+  let fileId: string | undefined;
+  let rows: TimeStudyRow[] = [];
+  let steps: ChartStep[] = [];
+
+  if (typeof fileIdOrRows === 'string') {
+    fileId = fileIdOrRows;
+    rows = (rowsOrSteps as TimeStudyRow[]) || [];
+    steps = (stepsOrFileId as ChartStep[]) || [];
+  } else if (Array.isArray(fileIdOrRows)) {
+    rows = fileIdOrRows;
+    steps = (rowsOrSteps as ChartStep[]) || [];
+    fileId = typeof stepsOrFileId === 'string' ? stepsOrFileId : undefined;
+  } else if (fileIdOrRows && typeof fileIdOrRows === 'object') {
+    fileId = fileIdOrRows.fileId;
+    rows = fileIdOrRows.rows || [];
+    steps = fileIdOrRows.steps || [];
+  }
+
+  const errors: string[] = [];
+
+  if (!fileId || typeof fileId !== 'string' || !fileId.trim()) {
+    errors.push('Missing expected fileId');
+  }
+
+  const rowIdSet = new Set<string>();
+  for (const row of rows) {
+    if (!row.id) {
+      errors.push('Row missing id');
+    } else if (rowIdSet.has(row.id)) {
+      errors.push(`Duplicate row id '${row.id}' in rows`);
+    } else {
+      rowIdSet.add(row.id);
+    }
+  }
+
+  const stepIdSet = new Set<string>();
+  const stepMap = new Map<string, ChartStep>();
+  for (const step of steps) {
+    if (!step.id) {
+      errors.push('Step missing id');
+    } else if (stepIdSet.has(step.id)) {
+      errors.push(`Duplicate step id '${step.id}' in steps`);
+    } else {
+      stepIdSet.add(step.id);
+      stepMap.set(step.id, step);
+    }
+  }
+
+  const stepToRowLinks = new Map<string, string>();
+
+  for (const row of rows) {
+    if (!row.m4Link) continue;
+    const link = row.m4Link;
+
+    if (link.v !== 1) {
+      errors.push(`Invalid link version '${link.v}' on row '${row.id}', expected 1`);
+    }
+
+    if (!link.rowId || link.rowId !== row.id) {
+      errors.push(`Link rowId '${link.rowId}' does not match actual row id '${row.id}'`);
+    }
+
+    if (fileId && link.fileId !== fileId) {
+      errors.push(`Foreign file ID '${link.fileId}' on row '${row.id}', expected '${fileId}'`);
+    } else if (!link.fileId) {
+      errors.push(`Link missing fileId on row '${row.id}'`);
+    }
+
+    if (!link.via || !['confirmed', 'import', 'export'].includes(link.via)) {
+      errors.push(`Invalid via '${link.via}' on row '${row.id}'`);
+    }
+
+    if (isMachineRow(row)) {
+      errors.push(`Machine row '${row.id}' (${row.operator}) is ineligible for worker linking`);
+    } else if (!ALL_WORKERS.includes(row.operator as OperatorType)) {
+      errors.push(`Row '${row.id}' operator '${row.operator}' is ineligible for worker linking`);
+    }
+
+    if (!link.stepId) {
+      errors.push(`Link missing stepId on row '${row.id}'`);
+    } else {
+      const targetStep = stepMap.get(link.stepId);
+      if (!targetStep) {
+        errors.push(`Missing step: stepId '${link.stepId}' linked from row '${row.id}' not found in steps`);
+      } else {
+        if (targetStep.operator === 'Auto M/C') {
+          errors.push(`Target step '${targetStep.id}' is Auto M/C machine step and ineligible for worker linking`);
+        } else if (!ALL_WORKERS.includes(targetStep.operator as OperatorType)) {
+          errors.push(`Target step '${targetStep.id}' operator '${targetStep.operator}' is ineligible for worker linking`);
+        }
+
+        if (stepToRowLinks.has(link.stepId)) {
+          errors.push(`Many-to-one relation: step '${link.stepId}' is already linked to row '${stepToRowLinks.get(link.stepId)}', cannot link to row '${row.id}'`);
+        } else {
+          stepToRowLinks.set(link.stepId, row.id);
+        }
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    ok: errors.length === 0,
+    errors,
+  };
+}
+
+export const validateM4Relation = validateTimeStudyM4Links;
+export const validateM4Links = validateTimeStudyM4Links;
+export const validateTimeStudyRelation = validateTimeStudyM4Links;
+

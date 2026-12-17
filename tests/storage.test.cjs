@@ -127,6 +127,9 @@ test('loadDatabaseFromCloud trusts a local file whose updatedAt still matches Cl
       const u = String(url);
       if (u.includes('/api/trash')) return mockResponse({ entries: [], hiddenFolderIds: [], hiddenFileIds: [] });
       if (u.includes('/api/folders')) return mockResponse([]);
+      if (u.includes('/api/files?id=file-1')) {
+        return mockResponse({ id: 'file-1', name: 'Chart', folderId: 'folder-1', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z', lockedAt: null, content: { header: { ...blankHeader, processName: 'CONFIRMED CURRENT CONTENT' }, steps: [], layoutDiagram: { elements: [], connections: [] } } });
+      }
       if (u.includes('/api/files')) {
         return mockResponse([{ id: 'file-1', name: 'Chart', folderId: 'folder-1', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' }]);
       }
@@ -711,6 +714,110 @@ test('getRevisionSnapshotCloud rejects API failures and malformed responses with
     const storage = loadStorage();
     const networkFailure = await storage.getRevisionSnapshotCloud('snapshot-1');
     assert.deepEqual(networkFailure, { ok: false, error: 'network unreachable' });
+  } finally {
+    restoreGlobals();
+  }
+});
+
+// ── moveFileCloud: metadata-only move contract ─────────────────────────────
+
+test('moveFileCloud sends PUT /api/files with only id, folderId, and updatedAt', async () => {
+  let capturedMethod;
+  let capturedBody;
+  installGlobals({
+    local: undefined,
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), '/api/files');
+      capturedMethod = init.method;
+      capturedBody = JSON.parse(init.body);
+      return mockResponse({ success: true, id: 'file-1', updatedAt: '2026-12-17T00:00:00.000Z' });
+    },
+  });
+  try {
+    const storage = loadStorage();
+    const result = await storage.moveFileCloud('file-1', 'folder-b', '2026-12-17T00:00:00.000Z');
+    assert.equal(capturedMethod, 'PUT');
+    assert.deepEqual(capturedBody, {
+      id: 'file-1',
+      folderId: 'folder-b',
+      updatedAt: '2026-12-17T00:00:00.000Z',
+    });
+    assert.equal('content' in capturedBody, false, 'must never send content during metadata-only move');
+    assert.equal('name' in capturedBody, false, 'must never send name during metadata-only move');
+    assert.deepEqual(result, { ok: true, id: 'file-1', updatedAt: '2026-12-17T00:00:00.000Z' });
+  } finally {
+    restoreGlobals();
+  }
+});
+
+test('moveFileCloud returns locked:true on HTTP 409 locked revision response', async () => {
+  installGlobals({
+    local: undefined,
+    fetchImpl: async () => mockResponse({
+      error: 'this revision is locked — open a new revision to keep editing',
+      id: 'file-1',
+      locked: true,
+    }, 409),
+  });
+  try {
+    const storage = loadStorage();
+    const result = await storage.moveFileCloud('file-1', 'folder-b', '2026-12-17T00:00:00.000Z');
+    assert.equal(result.ok, false);
+    assert.equal(result.locked, true);
+    assert.match(result.error, /locked/);
+  } finally {
+    restoreGlobals();
+  }
+});
+
+test('moveFileCloud reports failure on HTTP errors, malformed 200, and network throw', async () => {
+  installGlobals({
+    local: undefined,
+    fetchImpl: async () => mockResponse({ error: 'folderId does not reference an existing folder' }, 400),
+  });
+  try {
+    const storage = loadStorage();
+    const badReq = await storage.moveFileCloud('file-1', 'missing-folder', '2026-12-17T00:00:00.000Z');
+    assert.equal(badReq.ok, false);
+    assert.match(badReq.error, /API \/api\/files → 400/);
+  } finally {
+    restoreGlobals();
+  }
+
+  installGlobals({
+    local: undefined,
+    fetchImpl: async () => mockResponse({ error: 'no chart row was updated — this id does not exist in Cloud', id: 'file-1' }, 409),
+  });
+  try {
+    const storage = loadStorage();
+    const missingRow = await storage.moveFileCloud('file-1', 'folder-b', '2026-12-17T00:00:00.000Z');
+    assert.equal(missingRow.ok, false);
+    assert.equal(missingRow.locked, undefined);
+    assert.match(missingRow.error, /API \/api\/files → 409/);
+  } finally {
+    restoreGlobals();
+  }
+
+  installGlobals({
+    local: undefined,
+    fetchImpl: async () => mockResponse({ success: true, id: 'file-1' }),
+  });
+  try {
+    const storage = loadStorage();
+    const malformed = await storage.moveFileCloud('file-1', 'folder-b', '2026-12-17T00:00:00.000Z');
+    assert.deepEqual(malformed, { ok: false, error: 'move did not return an explicit confirmed response' });
+  } finally {
+    restoreGlobals();
+  }
+
+  installGlobals({
+    local: undefined,
+    fetchImpl: async () => { throw new TypeError('network down'); },
+  });
+  try {
+    const storage = loadStorage();
+    const netErr = await storage.moveFileCloud('file-1', 'folder-b', '2026-12-17T00:00:00.000Z');
+    assert.deepEqual(netErr, { ok: false, error: 'network down' });
   } finally {
     restoreGlobals();
   }

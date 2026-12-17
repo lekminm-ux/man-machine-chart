@@ -106,12 +106,12 @@ test('source contract: update benchmark / save button is separately disabled whe
   );
 });
 
-test('source contract: Module5 binds draggable={hasTimeStudy && !isLocked} in exactly 3 places', () => {
-  const matches = module5Source.match(/draggable=\{hasTimeStudy && !isLocked\}/g);
+test('source contract: shared Module5 job segment disables drag when locked', () => {
+  const matches = module5Source.match(/draggable=\{hasTimeStudy && !isLocked && !isSyncing\}/g);
   assert.strictEqual(
     matches ? matches.length : 0,
-    3,
-    'Module5_YamazumiChart.tsx must contain exactly 3 draggable={hasTimeStudy && !isLocked} bindings'
+    1,
+    'The shared job segment must have one lock-aware draggable binding'
   );
 });
 

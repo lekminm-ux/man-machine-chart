@@ -1,30 +1,78 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useChartStore } from '@/store/useChartStore';
-import { ALL_WORKERS, type OperatorType } from '@/types';
+import { ALL_WORKERS, type OperatorType, type TimeStudyRow } from '@/types';
 import { getCalculatedSteps, type CalculatedStep } from '@/lib/chart-utils';
 import {
   computeOperatorTotals,
   computeRowStats,
-  moveRowToOperator,
-  rowsForOperatorByCategory,
+  isMachineRow,
+  type PlanYamazumiInsertionRequest,
 } from '@/lib/time-study';
 import { BarChart3 } from 'lucide-react';
 
 const PERIODICAL_PATTERN = 'repeating-linear-gradient(45deg, rgba(30, 41, 59, 0.7) 0 3px, rgba(148, 163, 184, 0.45) 3px 7px)';
 const CHANGEOVER_PATTERN = 'linear-gradient(90deg, rgba(30, 41, 59, 0.6) 0 1px, transparent 1px 8px), linear-gradient(0deg, rgba(30, 41, 59, 0.6) 0 1px, transparent 1px 8px)';
+const JOB_DRAG_TYPE = 'application/x-yamazumi-job';
+type Insertion = PlanYamazumiInsertionRequest['insertion'];
+type DragPayload = { fileId: string; rowId: string; expectedUpdatedAt: string };
+
+const JOB_COLORS = [
+  '#2563eb', '#16a34a', '#d97706', '#dc2626', '#9333ea',
+  '#0891b2', '#ea580c', '#4f46e5', '#059669', '#ca8a04',
+  '#e11d48', '#7c3aed', '#0284c7', '#65a30d', '#c026d3'
+];
+
+export function getJobColor(id: string | number, fullFileIds?: (string | number)[]): string {
+  if (id === undefined || id === null || id === '') return '#94a3b8';
+  if (fullFileIds && fullFileIds.length > 0) {
+    const canonical = Array.from(new Set(fullFileIds.map(x => String(x)))).sort();
+    const idx = canonical.indexOf(String(id));
+    if (idx !== -1) {
+      if (idx < JOB_COLORS.length) {
+        return JOB_COLORS[idx];
+      }
+      const hue = Math.round(((idx - JOB_COLORS.length) * 137.5) % 360);
+      return `hsl(${hue}, 70%, 50%)`;
+    }
+  }
+  const str = String(id);
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash |= 0;
+  }
+  return JOB_COLORS[Math.abs(hash) % JOB_COLORS.length];
+}
+
+export function getJobLabel(id: string | number, isM1: boolean = false, seq?: number): string {
+  void isM1;
+  if (seq !== undefined && seq !== null) {
+    return `#${seq}`;
+  }
+  if (typeof id === 'number') {
+    return `#${id}`;
+  }
+  if (id === undefined || id === null) return '';
+  return String(id);
+}
 
 export default function Module5_YamazumiChart() {
   const activeFile = useChartStore(s => s.activeFile());
   const updateTimeMeasurement = useChartStore(s => s.updateTimeMeasurement);
-  const updateTimeStudy = useChartStore(s => s.updateTimeStudy);
+  const confirmYamazumiLink = useChartStore(s => s.confirmYamazumiLink);
+  const isSyncing = useChartStore(s => s.syncStatus === 'syncing');
 
   const [localTaktTime, setLocalTaktTime] = useState<number | string>(
     activeFile?.timeMeasurement?.taktTime || 60
   );
   const [draggingRowId, setDraggingRowId] = useState<string | null>(null);
-  const [draggingOverOperator, setDraggingOverOperator] = useState<OperatorType | null>(null);
+  const dragPayload = useRef<DragPayload | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ operator: OperatorType; insertion: Insertion } | null>(null);
+  const [selectedM4StepId, setSelectedM4StepId] = useState<Record<string, string>>({});
+  const [pairingError, setPairingError] = useState<string | null>(null);
+  const [showEmptyWorkers, setShowEmptyWorkers] = useState<boolean>(false);
 
   if (!activeFile) {
     return <div className="p-8 text-center text-slate-500">Please open a file from the sidebar to use Module 5.</div>;
@@ -62,40 +110,120 @@ export default function Module5_YamazumiChart() {
     : ALL_WORKERS.filter(w => operatorSteps[w].length > 0);
 
   const handleRowDragStart = (event: React.DragEvent<HTMLDivElement>, rowId: string) => {
+    if (isLocked || isSyncing) {
+      event.preventDefault();
+      return;
+    }
+    const payload = { fileId: activeFile.id, rowId, expectedUpdatedAt: activeFile.updatedAt };
     event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', rowId);
+    event.dataTransfer.setData(JOB_DRAG_TYPE, JSON.stringify(payload));
+    dragPayload.current = payload;
     setDraggingRowId(rowId);
   };
 
   const handleRowDragEnd = () => {
+    dragPayload.current = null;
     setDraggingRowId(null);
-    setDraggingOverOperator(null);
+    setDropTarget(null);
   };
 
-  const handleOperatorDragOver = (event: React.DragEvent<HTMLDivElement>, operator: OperatorType) => {
-    if (!hasTimeStudy) return;
+  const handleOperatorDragOver = (event: React.DragEvent<HTMLDivElement>, operator: OperatorType, insertion: Insertion) => {
+    if (isLocked || isSyncing || !dragPayload.current || !event.dataTransfer.types.includes(JOB_DRAG_TYPE)) return;
     event.preventDefault();
+    event.stopPropagation();
     event.dataTransfer.dropEffect = 'move';
-    setDraggingOverOperator(operator);
+    setDropTarget(previous => previous?.operator === operator &&
+      previous.insertion.position === insertion.position &&
+      previous.insertion.anchorRowId === insertion.anchorRowId ? previous : { operator, insertion });
   };
 
-  const handleOperatorDrop = (event: React.DragEvent<HTMLDivElement>, newOperator: OperatorType) => {
+  const handleOperatorDrop = (event: React.DragEvent<HTMLDivElement>, newOperator: OperatorType, insertion: Insertion) => {
     if (isLocked) return;
+    const payload = dragPayload.current;
+    if (!payload) return;
     event.preventDefault();
-    setDraggingRowId(null);
-    setDraggingOverOperator(null);
-    if (!hasTimeStudy || !activeFile.timeStudy) return;
+    event.stopPropagation();
+    handleRowDragEnd();
+    if (!hasTimeStudy) return;
+    if (event.dataTransfer.getData(JOB_DRAG_TYPE) !== JSON.stringify(payload)) {
+      window.alert('Invalid drag payload');
+      return;
+    }
 
-    const rowId = event.dataTransfer.getData('text/plain') || draggingRowId;
-    if (!rowId) return;
+    const { fileId, rowId, expectedUpdatedAt } = payload;
+    if (fileId !== activeFile.id) {
+      window.alert('Cannot drop row from a different file');
+      return;
+    }
 
-    const row = activeFile.timeStudy.rows.find(item => item.id === rowId);
-    if (!row || row.operator === newOperator) return;
+    if (expectedUpdatedAt !== activeFile.updatedAt) {
+      window.alert('Stale drag operation: file has been modified');
+      return;
+    }
 
-    updateTimeStudy(moveRowToOperator(activeFile.timeStudy, rowId, newOperator));
+    const result = useChartStore.getState().moveYamazumiJob({
+      fileId,
+      rowId,
+      targetOperator: newOperator,
+      expectedUpdatedAt,
+      insertion,
+    });
+    if (!result.ok && result.error) {
+      if (result.error.includes('missing durable link') || result.error.includes('durable link')) {
+        window.alert(
+          `${result.error}\nกรุณาเลือกงาน M4 ที่ตรงกันใน Job Key แล้วกด Confirm ก่อนลากอีกครั้ง\nPlease select the matching M4 job in Job Key and press Confirm before dragging again`
+        );
+      } else {
+        window.alert(result.error);
+      }
+    }
   };
 
-  const displayedOperators = hasTimeStudy && draggingRowId !== null
+  const rowInsertion = (event: React.DragEvent<HTMLDivElement>, anchorRowId: string): Insertion => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return { anchorRowId, position: event.clientY < rect.top + rect.height / 2 ? 'after' : 'before' };
+  };
+
+  const handleColumnDragLeave = (event: React.DragEvent<HTMLDivElement>, operator: OperatorType) => {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    setDropTarget(previous => previous?.operator === operator ? null : previous);
+  };
+
+  const renderJob = (row: TimeStudyRow, op: OperatorType, fullFileIds: string[]) => {
+    const rowMin = computeRowStats(row).min;
+    if (rowMin <= 0) return null;
+    const height = rowMin * pxPerSec;
+    const position = dropTarget?.operator === op && dropTarget.insertion.anchorRowId === row.id
+      ? dropTarget.insertion.position : null;
+    const borderColor = row.kind === 'walk' ? 'border-emerald-600' : row.kind === 'idle' ? 'border-red-600' : 'border-slate-700';
+    const pattern = row.category === 'periodical' ? PERIODICAL_PATTERN : row.category === 'changeover' ? CHANGEOVER_PATTERN : undefined;
+    return (
+      <div
+        key={row.id}
+        data-row-id={row.id}
+        data-insertion={position ?? undefined}
+        className={`relative w-full shrink-0 border-b ${borderColor} ${draggingRowId === row.id ? 'cursor-grabbing opacity-60' : isLocked ? 'cursor-not-allowed' : 'cursor-grab'}`}
+        style={{ height, backgroundColor: getJobColor(row.id, fullFileIds), backgroundImage: pattern, backgroundSize: row.category === 'changeover' ? '8px 8px' : undefined }}
+        title={`#${row.seq}/${row.jobElement}/${rowMin}s/${row.kind || 'regular'}/${row.category || 'regular'}`}
+        draggable={hasTimeStudy && !isLocked && !isSyncing}
+        onDragStart={event => handleRowDragStart(event, row.id)}
+        onDragEnd={handleRowDragEnd}
+        onDragOver={event => handleOperatorDragOver(event, op, rowInsertion(event, row.id))}
+        onDrop={event => handleOperatorDrop(event, op, rowInsertion(event, row.id))}
+      >
+        {height >= 18 && (
+          <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <span className="px-1 rounded bg-slate-900/80 text-[10px] font-medium text-white/90 truncate">
+              {getJobLabel(row.id, true, row.seq)}
+            </span>
+          </span>
+        )}
+        {position && <span aria-hidden className={`pointer-events-none absolute inset-x-0 z-30 h-1 bg-cyan-300 ${position === 'after' ? 'top-0' : 'bottom-0'}`} />}
+      </div>
+    );
+  };
+
+  const displayedOperators = hasTimeStudy && showEmptyWorkers
     ? ALL_WORKERS
     : activeOperators;
 
@@ -156,6 +284,15 @@ export default function Module5_YamazumiChart() {
           </div>
           
           <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 text-sm text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showEmptyWorkers}
+                onChange={e => setShowEmptyWorkers(e.target.checked)}
+                disabled={draggingRowId !== null}
+              />
+              Show empty workers
+            </label>
             <div className="flex items-center bg-slate-100 rounded-lg px-3 py-1.5 border border-slate-200">
               <span className="text-sm font-bold text-slate-600 mr-2">Takt Time (s):</span>
               <input
@@ -201,6 +338,7 @@ export default function Module5_YamazumiChart() {
               <div className="flex items-center gap-2"><div className="w-3 h-3 bg-slate-800 rounded-sm"></div> Manual Work</div>
               <div className="flex items-center gap-2"><div className="w-3 h-3 bg-emerald-500 rounded-sm"></div> Walking</div>
               <div className="flex items-center gap-2"><div className="w-3 h-3 bg-red-500 rounded-sm"></div> Idle</div>
+              <div className="flex items-center gap-2 text-xs text-slate-400">(fill=job, border/pattern=activity)</div>
               {hasTimeStudy && (
                 <>
                   <div className="flex items-center gap-2">
@@ -264,14 +402,16 @@ export default function Module5_YamazumiChart() {
             <div className="absolute left-10 right-0 bottom-[40px] h-full flex justify-around items-end pt-10">
               {displayedOperators.map(op => {
                 const hasRowsForOperator = activeOperators.includes(op);
-                const isDropTarget = draggingRowId !== null && draggingOverOperator === op;
+                const isDropTarget = dropTarget?.operator === op;
 
                 if (hasTimeStudy && !hasRowsForOperator) {
                   return (
                     <div
                       key={op}
-                      onDragOver={event => handleOperatorDragOver(event, op)}
-                      onDrop={event => handleOperatorDrop(event, op)}
+                      data-worker={op}
+                      onDragOver={event => handleOperatorDragOver(event, op, { position: 'tail' })}
+                      onDrop={event => handleOperatorDrop(event, op, { position: 'tail' })}
+                      onDragLeave={event => handleColumnDragLeave(event, op)}
                       className={`relative w-24 flex flex-col items-center ${isDropTarget ? 'rounded-lg bg-blue-50/70 ring-2 ring-blue-400' : ''}`}
                     >
                       <div
@@ -292,141 +432,58 @@ export default function Module5_YamazumiChart() {
                 const totalMin = total?.totalMin ?? 0;
                 const totalMax = total?.totalMax ?? 0;
                 const totalAverage = total?.totalAverage ?? 0;
-                const periodicalMin = total?.periodicalMin ?? 0;
-                const changeoverMin = total?.changeoverMin ?? 0;
-                const regularRows = hasTimeStudy
-                  ? rowsForOperatorByCategory(activeFile.timeStudy!, op, 'regular')
-                  : [];
-                const periodicalRows = hasTimeStudy
-                  ? rowsForOperatorByCategory(activeFile.timeStudy!, op, 'periodical')
-                  : [];
-                const changeoverRows = hasTimeStudy
-                  ? rowsForOperatorByCategory(activeFile.timeStudy!, op, 'changeover')
-                  : [];
+                const categoryMin = (total?.periodicalMin ?? 0) + (total?.changeoverMin ?? 0);
+                const rows = activeFile.timeStudy?.rows ?? [];
+                const jobs = rows.filter(row => row.operator === op && !isMachineRow(row) && computeRowStats(row).min > 0);
+                const fullFileIds = rows.map(row => row.id);
+                const stackHeight = jobs.reduce((height, row) => height + computeRowStats(row).min * pxPerSec, 0);
+                const columnInsertion = (event: React.DragEvent<HTMLDivElement>): Insertion => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  let bottom = rect.bottom;
+                  for (const row of jobs) {
+                    const height = computeRowStats(row).min * pxPerSec;
+                    if (event.clientY >= bottom - height) {
+                      return { position: event.clientY >= bottom - height / 2 ? 'before' : 'after', anchorRowId: row.id };
+                    }
+                    bottom -= height;
+                  }
+                  const last = jobs[jobs.length - 1];
+                  return last ? { position: 'after', anchorRowId: last.id } : { position: 'tail' };
+                };
                 return (
                   <div
                     key={op}
-                    onDragOver={hasTimeStudy ? event => handleOperatorDragOver(event, op) : undefined}
-                    onDrop={hasTimeStudy ? event => handleOperatorDrop(event, op) : undefined}
+                    data-worker={op}
+                    onDragOver={hasTimeStudy ? event => handleOperatorDragOver(event, op, columnInsertion(event)) : undefined}
+                    onDrop={hasTimeStudy ? event => handleOperatorDrop(event, op, columnInsertion(event)) : undefined}
+                    onDragLeave={hasTimeStudy ? event => handleColumnDragLeave(event, op) : undefined}
                     className={`relative w-24 flex flex-col items-center group ${isDropTarget ? 'rounded-lg bg-blue-50/70 ring-2 ring-blue-400' : ''}`}
                   >
                     {/* The Stacked Bar */}
                     {hasTimeStudy ? (
                       <div className="w-16 relative shadow-sm rounded-t-sm" style={{ height: maxTotalTime * pxPerSec }}>
-                        <div
-                          className="absolute bottom-0 left-0 right-0 flex flex-col-reverse overflow-hidden rounded-t-sm"
-                          style={{ height: totalMin * pxPerSec }}
-                        >
-                          {regularRows.map(row => {
-                            const rowMin = computeRowStats(row).min;
-                            if (rowMin <= 0) return null;
-
-                            let className = 'w-full bg-slate-800 border-b border-slate-700';
-                            if (row.kind === 'walk') {
-                              className = 'w-full bg-emerald-500 border-b border-emerald-600';
-                            } else if (row.kind === 'idle') {
-                              className = 'w-full bg-red-500 border-b border-red-600';
-                            }
-
-                            return (
-                              <div
-                                key={row.id}
-                                data-row-id={row.id}
-                                 className={`${className} ${draggingRowId === row.id ? 'cursor-grabbing opacity-60' : isLocked ? 'cursor-not-allowed' : 'cursor-grab'}`}
-                                style={{ height: rowMin * pxPerSec }}
-                                title={`${row.jobElement}: ${rowMin}s`}
-                                 draggable={hasTimeStudy && !isLocked}
-                                onDragStart={event => handleRowDragStart(event, row.id)}
-                                onDragEnd={handleRowDragEnd}
-                              />
-                            );
-                          })}
+                        <div className="absolute inset-x-0 bottom-0 flex flex-col-reverse rounded-t-sm">
+                          {jobs.map(row => renderJob(row, op, fullFileIds))}
                         </div>
 
                         {totalMax > totalMin && (
                           <div
-                            className="absolute left-0 right-0 border border-slate-500/80"
+                            className="pointer-events-none absolute left-0 right-0 border border-slate-500/80"
                             style={{
-                              bottom: totalMin * pxPerSec,
+                              bottom: stackHeight,
                               height: (totalMax - totalMin) * pxPerSec,
                               backgroundImage: 'repeating-linear-gradient(135deg, rgba(71, 85, 105, 0.35) 0 4px, rgba(226, 232, 240, 0.55) 4px 8px)',
                             }}
-                            title={`Max overlay: ${totalMax}s (Min: ${totalMin}s)`}
+                            aria-label={`Regular max plus category minimums: ${totalMax + categoryMin}s`}
                           />
                         )}
 
                         {totalAverage > 0 && (
                           <div
-                            className="absolute -left-1 -right-1 z-20 h-1 bg-violet-700 rounded-full shadow-sm"
+                            className="pointer-events-none absolute -left-1 -right-1 z-20 h-1 bg-violet-700 rounded-full shadow-sm"
                             style={{ bottom: totalAverage * pxPerSec, transform: 'translateY(50%)' }}
-                            title={`Average: ${totalAverage}s`}
+                            aria-label={`Regular average: ${totalAverage}s`}
                           />
-                        )}
-
-                        {periodicalMin > 0 && (
-                          <div
-                            className="absolute left-0 right-0 z-10 flex flex-col-reverse overflow-hidden border border-slate-700/80"
-                            style={{
-                              bottom: totalMax * pxPerSec,
-                              height: periodicalMin * pxPerSec,
-                              backgroundColor: '#334155',
-                            }}
-                          >
-                            {periodicalRows.map(row => {
-                              const rowMin = computeRowStats(row).min;
-                              if (rowMin <= 0) return null;
-
-                              return (
-                                <div
-                                  key={row.id}
-                                  data-row-id={row.id}
-                                   className={`w-full border-b border-slate-700/80 ${draggingRowId === row.id ? 'cursor-grabbing opacity-60' : isLocked ? 'cursor-not-allowed' : 'cursor-grab'}`}
-                                  style={{
-                                    height: rowMin * pxPerSec,
-                                    backgroundColor: '#334155',
-                                    backgroundImage: PERIODICAL_PATTERN,
-                                  }}
-                                  title={`${row.jobElement}: ${rowMin}s`}
-                                   draggable={hasTimeStudy && !isLocked}
-                                  onDragStart={event => handleRowDragStart(event, row.id)}
-                                  onDragEnd={handleRowDragEnd}
-                                />
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {changeoverMin > 0 && (
-                          <div
-                            className="absolute left-0 right-0 z-10 flex flex-col-reverse overflow-hidden border border-slate-700/80 rounded-t-sm"
-                            style={{
-                              bottom: (totalMax + periodicalMin) * pxPerSec,
-                              height: changeoverMin * pxPerSec,
-                            }}
-                          >
-                            {changeoverRows.map(row => {
-                              const rowMin = computeRowStats(row).min;
-                              if (rowMin <= 0) return null;
-
-                              return (
-                                <div
-                                  key={row.id}
-                                  data-row-id={row.id}
-                                   className={`w-full border-b border-slate-700/80 ${draggingRowId === row.id ? 'cursor-grabbing opacity-60' : isLocked ? 'cursor-not-allowed' : 'cursor-grab'}`}
-                                  style={{
-                                    height: rowMin * pxPerSec,
-                                    backgroundColor: '#334155',
-                                    backgroundImage: CHANGEOVER_PATTERN,
-                                    backgroundSize: '8px 8px',
-                                  }}
-                                  title={`${row.jobElement}: ${rowMin}s`}
-                                   draggable={hasTimeStudy && !isLocked}
-                                  onDragStart={event => handleRowDragStart(event, row.id)}
-                                  onDragEnd={handleRowDragEnd}
-                                />
-                              );
-                            })}
-                          </div>
                         )}
                       </div>
                     ) : (
@@ -435,31 +492,54 @@ export default function Module5_YamazumiChart() {
                           const hManual = step.calcManual * pxPerSec;
                           const hWalk = step.calcWalk * pxPerSec;
                           const hIdle = step.calcIdle * pxPerSec;
+                          const jobColor = getJobColor(step.id, (activeFile?.steps || []).map((s) => s.id));
 
                           return (
                             <React.Fragment key={step.id}>
                               {hManual > 0 && (
                                 <div
-                                  className="w-full bg-slate-800 border-b border-slate-700 hover:bg-slate-700 transition-colors cursor-pointer relative"
-                                  style={{ height: hManual }}
-                                  title={`${step.description} (Manual: ${step.calcManual}s)`}
+                                  className="w-full border-b border-slate-700 hover:opacity-90 transition-colors cursor-pointer relative"
+                                  style={{ height: hManual, backgroundColor: jobColor }}
+                                  title={`#${step.no}/${step.description}/manual/${step.calcManual}s`}
                                 >
-                                  {hManual > 15 && <span className="absolute inset-0 flex items-center justify-center text-[10px] text-white opacity-0 group-hover:opacity-100 truncate px-1">{step.calcManual}s</span>}
+                                  {hManual >= 18 && (
+                                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                                      <span className="px-1 rounded bg-slate-900/80 text-[10px] font-medium text-white/90 truncate">
+                                      #{step.no}
+                                      </span>
+                                    </span>
+                                  )}
                                 </div>
                               )}
                               {hWalk > 0 && (
                                 <div
-                                  className="w-full bg-emerald-500 border-b border-emerald-600 hover:bg-emerald-400 transition-colors cursor-pointer relative"
-                                  style={{ height: hWalk }}
-                                  title={`${step.description} (Walk: ${step.calcWalk}s)`}
-                                ></div>
+                                  className="w-full border-b border-emerald-600 hover:opacity-90 transition-colors cursor-pointer relative"
+                                  style={{ height: hWalk, backgroundColor: jobColor }}
+                                  title={`#${step.no}/${step.description}/walk/${step.calcWalk}s`}
+                                >
+                                  {hWalk >= 18 && (
+                                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                                      <span className="px-1 rounded bg-slate-900/80 text-[10px] font-medium text-white/90 truncate">
+                                      #{step.no}
+                                      </span>
+                                    </span>
+                                  )}
+                                </div>
                               )}
                               {hIdle > 0 && (
                                 <div
-                                  className="w-full bg-red-500 border-b border-red-600 hover:bg-red-400 transition-colors cursor-pointer relative"
-                                  style={{ height: hIdle }}
-                                  title={`${step.description} (Idle: ${step.calcIdle}s)`}
-                                ></div>
+                                  className="w-full border-b border-red-600 hover:opacity-90 transition-colors cursor-pointer relative"
+                                  style={{ height: hIdle, backgroundColor: jobColor }}
+                                  title={`#${step.no}/${step.description}/idle/${step.calcIdle}s`}
+                                >
+                                  {hIdle >= 18 && (
+                                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                                      <span className="px-1 rounded bg-slate-900/80 text-[10px] font-medium text-white/90 truncate">
+                                      #{step.no}
+                                      </span>
+                                    </span>
+                                  )}
+                                </div>
                               )}
                             </React.Fragment>
                           );
@@ -470,8 +550,8 @@ export default function Module5_YamazumiChart() {
                     {/* Total Time Label above bar */}
                     {hasTimeStudy ? (
                       <div className="absolute -top-9 text-center text-sm font-bold text-slate-700 font-mono whitespace-nowrap">
-                        <div>Max {totalMax}s</div>
-                        <div className="text-[10px] font-normal text-slate-500">Min {totalMin}s · Avg {totalAverage}s</div>
+                        <div>Max {totalMax + categoryMin}s</div>
+                        <div className="text-[10px] font-normal text-slate-500">Min {totalMin + categoryMin}s · Regular avg {totalAverage}s</div>
                       </div>
                     ) : (
                       <div className="absolute -top-6 text-sm font-bold text-slate-700 font-mono">
@@ -494,7 +574,131 @@ export default function Module5_YamazumiChart() {
               )}
             </div>
           </div>
-          
+
+          <div className="mt-4 border-t pt-3">
+            <div className="text-xs font-semibold text-slate-500 mb-2">Job Key</div>
+            {pairingError && (
+              <div className="text-xs text-red-600 bg-red-50 p-2 rounded border border-red-200 mb-2">
+                {pairingError}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-3">
+              {(() => {
+                const m4Steps = (activeFile.steps ?? []).filter(
+                  s => s.operator && ALL_WORKERS.includes(s.operator as OperatorType)
+                );
+                const fullJobs = hasTimeStudy
+                  ? (activeFile.timeStudy?.rows ?? []).map((r, idx) => ({
+                      id: r.id,
+                      seq: r.seq !== undefined ? r.seq : idx + 1,
+                      name: r.jobElement,
+                      kind: r.kind || 'man',
+                      category: r.category || '',
+                      operator: r.operator || '',
+                      m4Link: r.m4Link
+                    }))
+                  : (activeFile.steps ?? []).map((s, idx) => {
+                      const acts = [
+                        s.manualTime > 0 ? 'manual' : '',
+                        s.machineTime > 0 ? 'machine' : '',
+                        s.walkingTime > 0 ? 'walk' : '',
+                        s.idleTime > 0 ? 'idle' : ''
+                      ].filter(Boolean).join(', ');
+                      return {
+                        id: s.id,
+                        seq: s.no !== undefined ? s.no : idx + 1,
+                        name: s.description,
+                        kind: 'M4',
+                        category: acts,
+                        operator: s.operator || '',
+                        m4Link: undefined
+                      };
+                    });
+                const fullFileIds = fullJobs.map(j => j.id);
+                return fullJobs.map((job, idx) => {
+                  const isEligible = hasTimeStudy && job.kind !== 'machine' && (job.kind === 'man' || job.kind === 'walk' || job.kind === 'idle') && ALL_WORKERS.includes(job.operator as OperatorType);
+                  const link = job.m4Link;
+                  const isLinked = Boolean(link?.stepId);
+                  const currentSelection = selectedM4StepId[job.id] !== undefined
+                    ? selectedM4StepId[job.id]
+                    : (link?.stepId || '');
+
+                  return (
+                    <div
+                      key={job.id ? String(job.id) : idx}
+                      className="flex flex-wrap items-center gap-2 text-xs p-2 rounded border bg-slate-50 border-slate-200"
+                    >
+                      <span
+                        className="w-3 h-3 rounded inline-block shrink-0"
+                        style={{ backgroundColor: getJobColor(job.id, fullFileIds) }}
+                      />
+                      <span className="font-semibold">#{job.seq}</span>
+                      <span>{job.name}</span>
+                      <span className="text-slate-500">[{job.kind}]</span>
+                      {job.category && <span className="text-slate-400">({job.category})</span>}
+                      {job.operator && (
+                        <span className="text-slate-600 font-medium">({job.operator})</span>
+                      )}
+                      {hasTimeStudy && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                            isLinked
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-amber-50 text-amber-700 border-amber-200'
+                          }`}
+                        >
+                          {isLinked ? 'Linked' : 'Unlinked'}
+                        </span>
+                      )}
+                      {isEligible && (
+                        <div className="flex items-center gap-1.5 ml-2">
+                          <select
+                            aria-label={`Select M4 step for job ${job.name}`}
+                            className="border rounded px-2 py-0.5 text-xs bg-white text-slate-800 disabled:opacity-50"
+                            disabled={isLocked}
+                            value={currentSelection}
+                            onChange={e => {
+                              const val = e.target.value;
+                              setSelectedM4StepId(prev => ({ ...prev, [job.id]: val }));
+                              setPairingError(null);
+                            }}
+                          >
+                            <option value="">-- Select M4 Step --</option>
+                            {m4Steps.map((s, sIdx) => (
+                              <option key={s.id} value={s.id}>
+                                #{s.no !== undefined ? s.no : sIdx + 1} {s.description} ({s.operator || 'Operator'})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={isLocked || !currentSelection}
+                            onClick={() => {
+                              if (!currentSelection) return;
+                              const res = confirmYamazumiLink({
+                                fileId: activeFile.id,
+                                rowId: job.id,
+                                stepId: currentSelection,
+                                expectedUpdatedAt: activeFile.updatedAt
+                              });
+                              if (!res.ok) {
+                                setPairingError(res.error || 'Failed to link job');
+                              } else {
+                                setPairingError(null);
+                              }
+                            }}
+                            className="px-2 py-0.5 bg-blue-600 text-white rounded text-xs hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium"
+                          >
+                            Confirm
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
         </div>
       </div>
     </div>

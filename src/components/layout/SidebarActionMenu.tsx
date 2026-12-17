@@ -74,8 +74,7 @@ export function SidebarActionMenu({
       id: 'move',
       label: 'Move to…',
       icon: '🔄',
-      helperText: 'Server-side authorization not shipped',
-      disabled: false,
+      disabled: !cloudReady,
       action: onMove,
     },
     {

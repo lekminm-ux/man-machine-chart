@@ -132,6 +132,14 @@ export interface TimeMeasurement {
  */
 export type TimeStudyKind = 'man' | 'machine' | 'walk' | 'idle';
 
+export interface TimeStudyM4Link {
+  v: 1;
+  fileId: string;
+  rowId: string;
+  stepId: string;
+  via: 'confirmed' | 'import' | 'export';
+}
+
 export interface TimeStudyRow {
   id: string;
   seq: number;
@@ -143,6 +151,7 @@ export interface TimeStudyRow {
   readings: (number | null)[];
   /** R2 object key for this row's reference photo (PIC), or null/absent if none uploaded. */
   photoKey?: string | null;
+  m4Link?: TimeStudyM4Link;
 }
 
 export interface TimeStudy {

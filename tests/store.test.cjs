@@ -63,6 +63,7 @@ function makeStorageMock(overrides = {}) {
     deleteFolderCloud: async () => {},
     createFileCloud: async () => {},
     saveFileCloud: async () => ({ ok: false, error: 'not implemented (default test mock — override saveFileCloud per test)' }),
+    moveFileCloud: async () => ({ ok: false, error: 'not implemented (default test mock — override moveFileCloud per test)' }),
     deleteFileCloud: async () => {},
     closeRevisionCloud: async () => ({ ok: false, error: 'not implemented (default test mock — override closeRevisionCloud per test)' }),
     openRevisionCloud: async () => ({ ok: false, error: 'not implemented (default test mock — override openRevisionCloud per test)' }),
@@ -331,6 +332,36 @@ test('duplicateFile(sourceId) keeps same-folder behavior', async () => {
   assert.equal(store.getState().files.find(f => f.id === sourceId).folderId, folderId);
 });
 
+test('duplicateFile remaps confirmed M5 links to the copied file and steps', async () => {
+  const store = await freshReadyStore();
+  await store.getState().createFolder('Source', 'custom');
+  const folderId = store.getState().folders[0].id;
+  await store.getState().createFile(folderId, 'Original');
+  const file = store.getState().activeFile();
+  const steps = [
+    { id: 'step-a', no: 1, operator: 'Worker A', manualTime: 10, walkingTime: 0, idleTime: 0, machineTime: 0 },
+    { id: 'step-b', no: 2, operator: 'Worker B', manualTime: 10, walkingTime: 0, idleTime: 0, machineTime: 0 },
+  ];
+  const rows = steps.map((step, index) => ({
+    id: 'row-' + index, seq: step.no, operator: step.operator, kind: 'man', readings: [10],
+    m4Link: { v: 1, fileId: file.id, rowId: 'row-' + index, stepId: step.id, via: 'confirmed' },
+  }));
+  store.setState({ files: [{ ...file, steps, timeStudy: { rows, readingCount: 1 } }] });
+  await store.getState().duplicateFile(file.id);
+  const copy = store.getState().activeFile();
+  assert.notEqual(copy.id, file.id);
+  assert.deepEqual(copy.timeStudy.rows.map(row => [row.m4Link.fileId, row.m4Link.stepId]),
+    copy.steps.map(step => [copy.id, step.id]));
+  const result = store.getState().moveYamazumiJob({
+    fileId: copy.id, rowId: 'row-0', targetOperator: 'Worker B', expectedUpdatedAt: copy.updatedAt,
+    insertion: { position: 'after', anchorRowId: 'row-1' },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(Array.from(store.getState().activeFile().steps, step => step.id),
+    Array.from(copy.steps, step => step.id).reverse());
+  assert.deepEqual(store.getState().files.find(item => item.id === file.id).timeStudy.rows, rows);
+});
+
 test('duplicateFile with nonexistent destination makes no Cloud call or local copy', async () => {
   let cloudCalls = 0;
   const store = await freshReadyStore({ createFileCloud: async () => { cloudCalls++; } });
@@ -456,9 +487,9 @@ test('deleting the active chart leaves other unloaded charts unselected', async 
   assert.equal(store.getState().trashEntries[0].name, 'First');
 });
 
-test('a failed move leaves the local file state unchanged (rollback, not partial apply)', async () => {
+test('a failed move leaves the local file state unchanged (no partial apply)', async () => {
   const store = await freshReadyStore({
-    saveFileCloud: async () => ({ ok: false, error: 'server rejected the move' }),
+    moveFileCloud: async () => ({ ok: false, error: 'server rejected the move' }),
   });
   await store.getState().createFolder('Folder A', 'custom');
   const folderA = store.getState().folders[0].id;
@@ -468,11 +499,13 @@ test('a failed move leaves the local file state unchanged (rollback, not partial
   const fileId = store.getState().activeFileId;
 
   const beforeFiles = store.getState().files;
-  await store.getState().moveFile(fileId, folderB);
+  const result = await store.getState().moveFile(fileId, folderB);
 
-  assert.equal(store.getState().files, beforeFiles, 'a failed move must restore the exact pre-mutation files array');
+  assert.equal(result.ok, false);
+  assert.equal(store.getState().files, beforeFiles, 'a failed move must leave the pre-mutation files array intact');
   assert.equal(store.getState().files.find(f => f.id === fileId).folderId, folderA, 'the file must still belong to its original folder');
   assert.equal(store.getState().syncStatus, 'error');
+  assert.match(store.getState().moveMessage, /server rejected the move/);
 });
 
 test('a synthetic multi-level folder tree hydrates intact, matching every id and parentId', async () => {
@@ -824,7 +857,7 @@ test('renameFile is blocked against a local-only (_unsynced) file — no cloud c
 
 test('moveFile is blocked against a local-only (_unsynced) source file, and against moving into a local-only folder', async () => {
   let calls = 0;
-  const store = await freshReadyStore({ saveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
+  const store = await freshReadyStore({ moveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
   const unsyncedFile = {
     id: 'local-file-1', name: 'Never Synced', folderId: 'folder-1',
     createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
@@ -1018,22 +1051,50 @@ test('renameFile is blocked against a placeholder file whose content has not fin
   assert.equal(store.getState().files.find(f => f.id === 'file-1').name, 'Needs Loading', 'the placeholder must not be renamed locally either, to avoid a later save PUTting blank content under the new name');
 });
 
-test('moveFile is blocked against a placeholder file whose content has not finished loading from the cloud (_loaded:false)', async () => {
-  let calls = 0;
-  const store = await freshReadyStore({ saveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
+test('moveFile succeeds for an unopened placeholder (_loaded:false) via metadata-only moveFileCloud without calling saveFileCloud', async () => {
+  let saveCalls = 0;
+  let moveCalls = 0;
+  let cloudFolderId = 'folder-1';
+  let cloudUpdatedAt = '2026-01-01T00:00:00.000Z';
+  const store = await freshReadyStore({
+    saveFileCloud: async () => { saveCalls++; return { ok: true, id: 'x', updatedAt: 'x' }; },
+    moveFileCloud: async (id, folderId, updatedAt) => {
+      moveCalls++;
+      cloudFolderId = folderId;
+      cloudUpdatedAt = updatedAt;
+      return { ok: true, id, updatedAt };
+    },
+    loadFileFromCloud: async (id) => ({
+      ok: true,
+      file: {
+        id, name: 'Needs Loading', folderId: cloudFolderId,
+        createdAt: '2026-01-01T00:00:00.000Z', updatedAt: cloudUpdatedAt,
+        header: { ...blankHeader, processName: 'REAL CLOUD CONTENT' },
+        steps: [], layoutDiagram: { elements: [], connections: [] },
+      },
+    }),
+  });
+  const folderA = { id: 'folder-1', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const folderB = { id: 'folder-2', parentId: null, name: 'Folder B', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
   const placeholderFile = {
     id: 'file-1', name: 'Needs Loading', folderId: 'folder-1',
     createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
     header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
     _loaded: false,
   };
-  store.setState({ files: [placeholderFile] });
+  store.setState({ folders: [folderA, folderB], files: [placeholderFile] });
 
-  await store.getState().moveFile('file-1', 'some-other-folder');
+  const result = await store.getState().moveFile('file-1', 'folder-2');
 
-  assert.equal(calls, 0, 'no cloud call may be attempted against an unloaded placeholder');
-  assert.equal(store.getState().syncStatus, 'error');
-  assert.equal(store.getState().files.find(f => f.id === 'file-1').folderId, 'folder-1', 'the placeholder must not be moved locally either');
+  assert.equal(result.ok, true);
+  assert.equal(saveCalls, 0, 'must never call full-payload saveFileCloud on an unloaded placeholder');
+  assert.equal(moveCalls, 1, 'must use metadata-only moveFileCloud');
+  const moved = store.getState().files.find(f => f.id === 'file-1');
+  assert.equal(moved.folderId, 'folder-2');
+  assert.equal(moved.updatedAt, cloudUpdatedAt);
+  assert.equal(moved._loaded, false, 'must keep _loaded:false so subsequent open still fetches full content');
+  assert.equal(store.getState().syncStatus, 'saved');
+  assert.equal(store.getState().moveMessage, null);
 });
 
 test('duplicateFile is blocked against a placeholder file whose content has not finished loading from the cloud (_loaded:false)', async () => {
@@ -1336,17 +1397,20 @@ test('renameFile is blocked against a file with an unconfirmed save pending (_un
 
 test('moveFile is blocked against a file with an unconfirmed save pending (_unconfirmed)', async () => {
   let calls = 0;
-  const store = await freshReadyStore({ saveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
+  const store = await freshReadyStore({ moveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
+  const folderA = { id: 'folder-1', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const folderB = { id: 'some-other-folder', parentId: null, name: 'Folder B', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
   const unconfirmedFile = {
     id: 'file-1', name: 'Draft', folderId: 'folder-1',
     createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
     header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
     _loaded: true, _unconfirmed: true,
   };
-  store.setState({ files: [unconfirmedFile] });
+  store.setState({ folders: [folderA, folderB], files: [unconfirmedFile] });
 
-  await store.getState().moveFile('file-1', 'some-other-folder');
+  const result = await store.getState().moveFile('file-1', 'some-other-folder');
 
+  assert.equal(result.ok, false);
   assert.equal(calls, 0, 'no cloud call may be attempted against a file with an unconfirmed save pending');
   assert.equal(store.getState().syncStatus, 'error');
   assert.equal(store.getState().files.find(f => f.id === 'file-1').folderId, 'folder-1', 'must not be moved locally either');
@@ -1783,4 +1847,165 @@ test('Layout pointer/property transactions ignore unrelated end events and stay 
   state().endLayoutEdit('one', 'pointer');
   state().undoLayout(); assert.equal(layout().elements[0].x, 20); assert.equal(layout().elements[0].label, 'new');
   state().undoLayout(); assert.equal(layout().elements[0].label, 'a');
+});
+
+// ── Move File across folders ────────────────────────────────────────────────
+
+test('moveFile updates folderId and updatedAt for a loaded active chart while preserving in-memory content', async () => {
+  let cloudFolderId = 'folder-a';
+  let cloudUpdatedAt = '2026-01-01T00:00:00.000Z';
+  const store = await freshReadyStore({
+    moveFileCloud: async (id, folderId, updatedAt) => {
+      cloudFolderId = folderId;
+      cloudUpdatedAt = updatedAt;
+      return { ok: true, id, updatedAt };
+    },
+    loadFileFromCloud: async (id) => ({
+      ok: true,
+      file: {
+        id, name: 'Active Chart', folderId: cloudFolderId,
+        createdAt: '2026-01-01T00:00:00.000Z', updatedAt: cloudUpdatedAt,
+        header: { ...blankHeader, processName: 'SAVED ON CLOUD' },
+        steps: [], layoutDiagram: { elements: [], connections: [] },
+      },
+    }),
+  });
+  const folderA = { id: 'folder-a', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const folderB = { id: 'folder-b', parentId: null, name: 'Folder B', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const active = {
+    id: 'file-a', name: 'Active Chart', folderId: 'folder-a',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    header: { ...blankHeader, processName: 'IN-MEMORY UNSAVED EDIT' },
+    steps: [], layoutDiagram: { elements: [], connections: [] },
+    _loaded: true,
+  };
+  store.setState({ folders: [folderA, folderB], files: [active], activeFileId: 'file-a' });
+
+  const result = await store.getState().moveFile('file-a', 'folder-b');
+  assert.equal(result.ok, true);
+  const moved = store.getState().files.find(f => f.id === 'file-a');
+  assert.equal(moved.folderId, 'folder-b');
+  assert.equal(moved.updatedAt, cloudUpdatedAt);
+  assert.equal(moved._loaded, true);
+  assert.equal(moved.header.processName, 'IN-MEMORY UNSAVED EDIT', 'must preserve in-memory edits on active loaded chart');
+  assert.equal(store.getState().syncStatus, 'saved');
+});
+
+test('moveFile into the same folder is a clean no-op with zero cloud calls', async () => {
+  let calls = 0;
+  const store = await freshReadyStore({ moveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
+  const folderA = { id: 'folder-a', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const file = {
+    id: 'file-a', name: 'Chart', folderId: 'folder-a',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
+    _loaded: true,
+  };
+  store.setState({ folders: [folderA], files: [file] });
+
+  const result = await store.getState().moveFile('file-a', 'folder-a');
+  assert.equal(result.ok, true);
+  assert.equal(result.noop, true);
+  assert.equal(calls, 0);
+  assert.equal(store.getState().files[0].updatedAt, '2026-01-01T00:00:00.000Z');
+});
+
+test('moveFile refuses missing or _unconfirmed destination folders before any cloud call', async () => {
+  let calls = 0;
+  const store = await freshReadyStore({ moveFileCloud: async () => { calls++; return { ok: true, id: 'x', updatedAt: 'x' }; } });
+  const folderA = { id: 'folder-a', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const folderUnconfirmed = { id: 'folder-u', parentId: null, name: 'Unconfirmed', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z', _unconfirmed: true };
+  const file = {
+    id: 'file-a', name: 'Chart', folderId: 'folder-a',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
+    _loaded: true,
+  };
+  store.setState({ folders: [folderA, folderUnconfirmed], files: [file] });
+
+  const missingRes = await store.getState().moveFile('file-a', 'does-not-exist');
+  assert.equal(missingRes.ok, false);
+  assert.equal(store.getState().syncStatus, 'error');
+  assert.match(store.getState().moveMessage, /Destination folder not found/);
+
+  const unconfirmedRes = await store.getState().moveFile('file-a', 'folder-u');
+  assert.equal(unconfirmedRes.ok, false);
+  assert.equal(store.getState().syncStatus, 'error');
+  assert.match(store.getState().moveMessage, /not confirmed in Cloud/);
+  assert.equal(calls, 0);
+});
+
+test('moveFile refuses locally locked chart and handles server locked 409 on unloaded chart', async () => {
+  let calls = 0;
+  const store = await freshReadyStore({
+    moveFileCloud: async () => {
+      calls++;
+      return { ok: false, locked: true, error: 'this revision is locked — open a new revision to keep editing' };
+    },
+  });
+  const folderA = { id: 'folder-a', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const folderB = { id: 'folder-b', parentId: null, name: 'Folder B', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const locallyLocked = {
+    id: 'file-locked-local', name: 'Locked Local', folderId: 'folder-a',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    lockedAt: '2026-10-01T00:00:00.000Z',
+    header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
+    _loaded: true,
+  };
+  const unloadedLockedOnServer = {
+    id: 'file-locked-server', name: 'Locked Server', folderId: 'folder-a',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
+    _loaded: false,
+  };
+  store.setState({ folders: [folderA, folderB], files: [locallyLocked, unloadedLockedOnServer] });
+
+  const localRes = await store.getState().moveFile('file-locked-local', 'folder-b');
+  assert.equal(localRes.ok, false);
+  assert.equal(calls, 0);
+  assert.match(store.getState().moveMessage, /locked/);
+
+  const serverRes = await store.getState().moveFile('file-locked-server', 'folder-b');
+  assert.equal(serverRes.ok, false);
+  assert.equal(calls, 1);
+  assert.equal(store.getState().syncStatus, 'error');
+  assert.match(store.getState().moveMessage, /locked/);
+  assert.equal(store.getState().files.find(f => f.id === 'file-locked-server').folderId, 'folder-a');
+});
+
+test('moveFile marks syncStatus unconfirmed and leaves folderId unchanged when read-back fails or mismatches', async () => {
+  const folderA = { id: 'folder-a', parentId: null, name: 'Folder A', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const folderB = { id: 'folder-b', parentId: null, name: 'Folder B', processType: 'custom', expanded: true, createdAt: '2026-01-01T00:00:00.000Z' };
+  const file = {
+    id: 'file-a', name: 'Chart', folderId: 'folder-a',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    header: blankHeader, steps: [], layoutDiagram: { elements: [], connections: [] },
+    _loaded: false,
+  };
+
+  const storeFailRead = await freshReadyStore({
+    moveFileCloud: async (id, _folderId, updatedAt) => ({ ok: true, id, updatedAt }),
+    loadFileFromCloud: async () => ({ ok: false, error: 'readback timeout' }),
+  });
+  storeFailRead.setState({ folders: [folderA, folderB], files: [file] });
+
+  const failRes = await storeFailRead.getState().moveFile('file-a', 'folder-b');
+  assert.equal(failRes.ok, false);
+  assert.equal(storeFailRead.getState().syncStatus, 'unconfirmed');
+  assert.match(storeFailRead.getState().moveMessage, /read-back/);
+  assert.equal(storeFailRead.getState().files[0].folderId, 'folder-a');
+
+  const storeMismatch = await freshReadyStore({
+    moveFileCloud: async (id, _folderId, updatedAt) => ({ ok: true, id, updatedAt }),
+    loadFileFromCloud: async (id) => ({
+      ok: true,
+      file: { ...file, id, folderId: 'folder-a', updatedAt: '2026-01-01T00:00:00.000Z' },
+    }),
+  });
+  storeMismatch.setState({ folders: [folderA, folderB], files: [file] });
+
+  const mismatchRes = await storeMismatch.getState().moveFile('file-a', 'folder-b');
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(storeMismatch.getState().syncStatus, 'unconfirmed');
+  assert.equal(storeMismatch.getState().files[0].folderId, 'folder-a');
 });

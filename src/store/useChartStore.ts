@@ -11,16 +11,20 @@ import {
   loadLocalDatabase, saveLocalDatabase,
   loadDatabaseFromCloud, loadFileFromCloud,
   createFolderCloud, updateFolderCloud, deleteFolderCloud,
-  createFileCloud, saveFileCloud, deleteFileCloud,
+  createFileCloud, saveFileCloud, moveFileCloud, deleteFileCloud,
   restoreTrashCloud, acknowledgeTrashWarningCloud,
   closeRevisionCloud, openRevisionCloud,
   chartFileContent,
 } from '@/lib/storage';
-import { computeCycleTime } from '@/lib/chart-utils';
+import { computeCycleTime, getCalculatedSteps } from '@/lib/chart-utils';
 import {
   DEFAULT_READING_COUNT, stepsFromTimeStudy, timeStudyFromSteps,
+  validateTimeStudyM4Links,
   type PushBasis,
+  planYamazumiInsertion,
+  type PlanYamazumiInsertionRequest,
 } from '@/lib/time-study';
+import { ALL_WORKERS, type OperatorType } from '@/types';
 import { emptyMachineCapacity, machineCapacityFromTimeStudy } from '@/lib/machine-capacity';
 import { captureLayoutSelection, cloneLayoutSelection, type LayoutCopyBounds } from '@/lib/layout-copy';
 import { historyFor, recordLayout, finishLayoutEdit, sameLayout, snapshotLayout, type LayoutHistory } from '@/lib/layout-history';
@@ -46,12 +50,14 @@ interface ChartState extends AppDatabase {
   syncStatus: SyncStatus;
   trashEntries: TrashEntry[];
   trashMessage: string | null;
+  moveMessage: string | null;
   activeModule: 1 | 2 | 3 | 4 | 5 | 6;
   layoutClipboard: LayoutDiagram | null; // session only; excluded from local/cloud persistence
   layoutPasteCount: number;
   layoutHistory: Record<string, LayoutHistory>; // session only; never other modules
 
   setActiveModule: (m: 1 | 2 | 3 | 4 | 5 | 6) => void;
+  clearMoveMessage: () => void;
 
   // Hydration
   hydrate: () => Promise<void>;
@@ -69,7 +75,7 @@ interface ChartState extends AppDatabase {
 
   // File actions
   createFile: (folderId: string, name: string) => Promise<void>;
-  moveFile: (id: string, newFolderId: string) => Promise<void>;
+  moveFile: (id: string, newFolderId: string) => Promise<{ ok: boolean; error?: string; noop?: boolean }>;
   renameFile: (id: string, name: string) => Promise<void>;
   deleteFile: (id: string) => Promise<void>;
   restoreTrash: (id: string) => Promise<void>;
@@ -86,6 +92,8 @@ interface ChartState extends AppDatabase {
   // Module 1 — time measurement sheet
   updateTimeStudy: (study: TimeStudy) => void;
   patchTimeStudyRow: (rowId: string, patch: Partial<TimeStudyRow>) => void;
+  confirmYamazumiLink: (args: { fileId: string; rowId: string; stepId: string; expectedUpdatedAt: string }) => { ok: boolean; error?: string };
+  moveYamazumiJob: (args: { fileId: string; rowId: string; targetOperator: string; expectedUpdatedAt: string; insertion?: PlanYamazumiInsertionRequest['insertion'] }) => { ok: boolean; error?: string };
   /** Seed the sheet from the steps already typed into Module 4. */
   importTimeStudyFromSteps: () => number;
   /** Overwrite Module 4 steps (and therefore M3/M5) from the sheet. */
@@ -371,9 +379,11 @@ export const useChartStore = create<ChartState>((set, get) => ({
   syncStatus: 'idle',
   trashEntries: [],
   trashMessage: null,
+  moveMessage: null,
   activeModule: 4,
 
   setActiveModule: (m) => set({ activeModule: m }),
+  clearMoveMessage: () => set({ moveMessage: null }),
 
   // ── Hydration ─────────────────────────────────────────────────────────────────
   async hydrate() {
@@ -599,21 +609,82 @@ export const useChartStore = create<ChartState>((set, get) => ({
   },
 
   async moveFile(id, newFolderId) {
-    if (blockCloudMutation(set, get(), 'moveFile', id, newFolderId)) return;
+    set({ moveMessage: null });
+    if (blockCloudMutation(set, get(), 'moveFile', id, newFolderId)) {
+      const msg = 'Cannot move chart while Cloud is unavailable or the chart/destination folder is local-only.';
+      set({ moveMessage: msg });
+      return { ok: false, error: msg };
+    }
     const s = get();
     const file = s.files.find(f => f.id === id);
-    if (!file) return;
-    if (blockUnloadedFile(set, 'moveFile', file)) return;
-    if (blockUnconfirmedFile(set, 'moveFile', file)) return;
-    const snapshot: AppDatabase = { folders: s.folders, files: s.files, activeFileId: s.activeFileId };
+    if (!file) {
+      const msg = 'Chart not found.';
+      set({ syncStatus: 'error', moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+    const destFolder = s.folders.find(f => f.id === newFolderId);
+    if (!destFolder) {
+      const msg = 'Destination folder not found.';
+      set({ syncStatus: 'error', moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+    if ((destFolder as ChartFolder & { _unconfirmed?: boolean })._unconfirmed) {
+      const msg = 'Destination folder is not confirmed in Cloud.';
+      set({ syncStatus: 'error', moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+    if (file.folderId === newFolderId) {
+      return { ok: true, noop: true };
+    }
+    if (blockUnconfirmedFile(set, 'moveFile', file)) {
+      const msg = 'This chart has an unconfirmed save pending — retry Save before moving.';
+      set({ moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+    if (blockLockedFile(set, 'moveFile', file)) {
+      const msg = 'This revision is locked — open a new revision before moving this chart.';
+      set({ moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+
     const updatedAt = new Date().toISOString();
-    const next: AppDatabase = { ...snapshot, files: s.files.map(f => f.id === id ? { ...f, folderId: newFolderId, updatedAt } : f) };
-    const updatedFile = next.files.find(f => f.id === id);
-    if (!updatedFile) return;
-    await mutateWithRollback(set, snapshot, next, async () => {
-      const result = await saveFileCloud(updatedFile, updatedAt);
-      if (!result.ok) throw new Error(result.error);
-    });
+    set({ syncStatus: 'syncing' });
+
+    const writeResult = await moveFileCloud(id, newFolderId, updatedAt);
+    if (!writeResult.ok) {
+      const msg = writeResult.locked
+        ? 'This revision is locked — open a new revision before moving this chart.'
+        : (writeResult.error || 'Could not move chart. Please try again.');
+      set({ syncStatus: 'error', moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+
+    const readBack = await loadFileFromCloud(id);
+    if (
+      !readBack.ok ||
+      readBack.file.id !== id ||
+      readBack.file.folderId !== newFolderId ||
+      readBack.file.updatedAt !== writeResult.updatedAt
+    ) {
+      const msg = 'Move could not be confirmed by a fresh Cloud read-back. Reload to verify.';
+      set({ syncStatus: 'unconfirmed', moveMessage: msg });
+      return { ok: false, error: msg };
+    }
+
+    const cur = get();
+    const next: AppDatabase = {
+      folders: cur.folders,
+      files: cur.files.map(f =>
+        f.id === id
+          ? { ...f, folderId: readBack.file.folderId, updatedAt: readBack.file.updatedAt }
+          : f
+      ),
+      activeFileId: cur.activeFileId,
+    };
+    set({ ...next, syncStatus: 'saved', moveMessage: null });
+    persistLocal(next);
+    setTimeout(() => set(st => st.syncStatus === 'saved' ? { syncStatus: 'idle' } : {}), 2000);
+    return { ok: true };
   },
 
   async deleteFile(id) {
@@ -684,6 +755,22 @@ export const useChartStore = create<ChartState>((set, get) => ({
       ...step,
       id: uuidv4(),
     }));
+    const newFileId = uuidv4();
+    const newStepIds = new Map<string, string | null>();
+    file.steps.forEach((step, index) => {
+      newStepIds.set(step.id, newStepIds.has(step.id) ? null : newSteps[index].id);
+    });
+    const duplicatedTimeStudy = file.timeStudy && {
+      ...file.timeStudy,
+      rows: file.timeStudy.rows.map(row => {
+        const { m4Link, ...fields } = row;
+        const linkedStepId = m4Link && newStepIds.get(m4Link.stepId);
+        if (!m4Link) return row;
+        return m4Link.fileId === id && m4Link.rowId === row.id && linkedStepId
+          ? { ...fields, m4Link: { ...m4Link, fileId: newFileId, stepId: linkedStepId } }
+          : fields;
+      }),
+    };
 
     // Clone layout diagram elements and connections with new IDs to prevent collisions
     const newElements = file.layoutDiagram.elements.map(el => ({ ...el, id: uuidv4() }));
@@ -701,13 +788,14 @@ export const useChartStore = create<ChartState>((set, get) => ({
 
     const duplicatedFile: ChartFile = {
       ...file,
-      id: uuidv4(),
+      id: newFileId,
       folderId: destFolderId,
       name: `${file.name} - Copy`,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       lockedAt: null,
       steps: newSteps,
+      ...(duplicatedTimeStudy ? { timeStudy: duplicatedTimeStudy } : {}),
       layoutDiagram: {
         elements: newElements,
         connections: newConnections,
@@ -895,6 +983,358 @@ export const useChartStore = create<ChartState>((set, get) => ({
     });
   },
 
+  confirmYamazumiLink({ fileId, rowId, stepId, expectedUpdatedAt }) {
+    const s = get();
+    if (!s.activeFileId || s.activeFileId !== fileId) {
+      return { ok: false, error: 'File is not currently active' };
+    }
+    const matchingFiles = s.files.filter(f => f.id === fileId);
+    if (matchingFiles.length !== 1) {
+      return { ok: false, error: matchingFiles.length === 0 ? 'File not found' : 'Ambiguous file ID' };
+    }
+    const file = matchingFiles[0];
+    if ((file as { _loaded?: boolean })._loaded === false) {
+      return { ok: false, error: 'File content is unloaded' };
+    }
+    if (file.lockedAt) {
+      return { ok: false, error: 'File revision is locked' };
+    }
+    if (!expectedUpdatedAt || typeof expectedUpdatedAt !== 'string' || file.updatedAt !== expectedUpdatedAt) {
+      return { ok: false, error: 'Stale update: expectedUpdatedAt mismatch' };
+    }
+    if (!file.timeStudy || !Array.isArray(file.timeStudy.rows) || !Array.isArray(file.steps)) {
+      return { ok: false, error: 'Missing timeStudy rows or steps' };
+    }
+    const matchingRows = file.timeStudy.rows.filter(r => r.id === rowId);
+    if (matchingRows.length !== 1) {
+      return { ok: false, error: matchingRows.length === 0 ? 'Row not found' : 'Ambiguous row ID' };
+    }
+    const row = matchingRows[0];
+    const matchingSteps = file.steps.filter(st => st.id === stepId);
+    if (matchingSteps.length !== 1) {
+      return { ok: false, error: matchingSteps.length === 0 ? 'Step not found' : 'Ambiguous step ID' };
+    }
+    const step = matchingSteps[0];
+    if (!ALL_WORKERS.includes(row.operator as OperatorType) || !ALL_WORKERS.includes(step.operator as OperatorType)) {
+      return { ok: false, error: 'Ineligible worker or machine endpoint' };
+    }
+    const otherLinkedRow = file.timeStudy.rows.find(r => r.id !== rowId && r.m4Link?.stepId === stepId);
+    if (otherLinkedRow) {
+      return { ok: false, error: 'Target step is already linked to another row' };
+    }
+    const prospectiveRows = file.timeStudy.rows.map(r =>
+      r.id === rowId
+        ? {
+            ...r,
+            m4Link: {
+              v: 1 as const,
+              fileId: file.id,
+              rowId: row.id,
+              stepId: step.id,
+              via: 'confirmed' as const,
+            },
+          }
+        : r
+    );
+    const validation = validateTimeStudyM4Links(file.id, prospectiveRows, file.steps);
+    if (!validation.ok || !validation.valid) {
+      return { ok: false, error: validation.errors?.join('; ') || 'Link validation failed' };
+    }
+    const nextUpdatedAt = new Date().toISOString();
+    set(state => {
+      const nextFiles = state.files.map(f => {
+        if (f.id !== fileId) return f;
+        return {
+          ...f,
+          timeStudy: {
+            ...f.timeStudy!,
+            rows: prospectiveRows,
+          },
+          updatedAt: nextUpdatedAt,
+        };
+      });
+      const nextState = { ...state, files: nextFiles };
+      persistLocal(nextState);
+      return nextState;
+    });
+    return { ok: true };
+  },
+
+  moveYamazumiJob(action: { fileId: string; rowId: string; targetOperator: string; expectedUpdatedAt: string; insertion?: PlanYamazumiInsertionRequest['insertion'] }) {
+    if (!action || typeof action !== 'object' ||
+        (action.insertion !== undefined && (!action.insertion || typeof action.insertion !== 'object'))) {
+      return { ok: false, error: 'Invalid moveYamazumiJob action payload or insertion' };
+    }
+    const { fileId, rowId, targetOperator, expectedUpdatedAt, insertion } = action;
+    const s = get();
+    if (insertion && s.syncStatus === 'syncing') {
+      return { ok: false, error: 'Wait until saving finishes before moving a job' };
+    }
+    if (!s.activeFileId || s.activeFileId !== fileId) {
+      return { ok: false, error: 'File is not currently active' };
+    }
+    const matchingFiles = s.files.filter(f => f.id === fileId);
+    if (matchingFiles.length !== 1) {
+      return { ok: false, error: matchingFiles.length === 0 ? 'File not found' : 'Ambiguous file ID' };
+    }
+    const file = matchingFiles[0];
+    if ((file as { _loaded?: boolean })._loaded === false) {
+      return { ok: false, error: 'File content is unloaded' };
+    }
+    if (file.lockedAt) {
+      return { ok: false, error: 'File revision is locked' };
+    }
+    if (!expectedUpdatedAt || typeof expectedUpdatedAt !== 'string' || file.updatedAt !== expectedUpdatedAt) {
+      return { ok: false, error: 'Stale update: expectedUpdatedAt mismatch' };
+    }
+    if (!ALL_WORKERS.includes(targetOperator as OperatorType)) {
+      return { ok: false, error: 'Target operator is not an eligible worker' };
+    }
+    if (!file.timeStudy || !Array.isArray(file.timeStudy.rows) || !Array.isArray(file.steps)) {
+      return { ok: false, error: 'Missing timeStudy rows or steps' };
+    }
+    const hasInvalidEntry = (entry: { id: string; operator: string } | null) =>
+      !entry || typeof entry.id !== 'string' || !entry.id.trim() || typeof entry.operator !== 'string';
+    if ([...file.timeStudy.rows].some(hasInvalidEntry) || [...file.steps].some(hasInvalidEntry)) {
+      return { ok: false, error: 'Chart contains a malformed row or step' };
+    }
+    const matchingRows = file.timeStudy.rows.filter(r => Boolean(r && r.id === rowId));
+    if (matchingRows.length !== 1) {
+      return { ok: false, error: matchingRows.length === 0 ? 'Row not found' : 'Ambiguous row ID' };
+    }
+    const row = matchingRows[0];
+    if (!row.m4Link || !row.m4Link.stepId) {
+      return { ok: false, error: 'Row is missing durable link to step' };
+    }
+    if (row.m4Link.fileId && row.m4Link.fileId !== fileId) {
+      return { ok: false, error: 'Row link belongs to a foreign file' };
+    }
+    const matchingSteps = file.steps.filter(st => Boolean(st && st.id === row.m4Link!.stepId));
+    if (matchingSteps.length !== 1) {
+      return { ok: false, error: matchingSteps.length === 0 ? 'Linked step not found' : 'Ambiguous step ID' };
+    }
+    const step = matchingSteps[0];
+    if (!ALL_WORKERS.includes(row.operator as OperatorType) || !ALL_WORKERS.includes(step.operator as OperatorType)) {
+      return { ok: false, error: 'Ineligible worker or machine endpoint' };
+    }
+    if (insertion && row.operator !== step.operator) {
+      return { ok: false, error: 'Row and step operator mismatch' };
+    }
+    if (insertion) {
+      if ((insertion.position === 'before' || insertion.position === 'after') && !insertion.anchorRowId) {
+        return { ok: false, error: 'Anchor row ID is required for before/after insertion' };
+      }
+      if (insertion.anchorRowId) {
+        const matchingAnchorRows = file.timeStudy.rows.filter(r => Boolean(r && r.id === insertion.anchorRowId));
+        if (matchingAnchorRows.length !== 1) {
+          return { ok: false, error: matchingAnchorRows.length === 0 ? 'Anchor row not found' : 'Ambiguous anchor row ID' };
+        }
+        const anchorRow = matchingAnchorRows[0];
+        if (!anchorRow.m4Link || !anchorRow.m4Link.stepId) {
+          return { ok: false, error: 'Anchor row is missing durable link to step' };
+        }
+        if (anchorRow.m4Link.fileId && anchorRow.m4Link.fileId !== fileId) {
+          return { ok: false, error: 'Anchor row link belongs to a foreign file' };
+        }
+        const matchingAnchorSteps = file.steps.filter(st => Boolean(st && st.id === anchorRow.m4Link!.stepId));
+        if (matchingAnchorSteps.length !== 1) {
+          return { ok: false, error: matchingAnchorSteps.length === 0 ? 'Anchor step not found' : 'Ambiguous anchor step ID' };
+        }
+        const anchorStep = matchingAnchorSteps[0];
+        if (!ALL_WORKERS.includes(anchorRow.operator as OperatorType) || !ALL_WORKERS.includes(anchorStep.operator as OperatorType)) {
+          return { ok: false, error: 'Ineligible worker or machine endpoint' };
+        }
+        if (anchorRow.operator !== anchorStep.operator) {
+          return { ok: false, error: 'Anchor row and step operator mismatch' };
+        }
+      }
+    }
+    const originalValidation = validateTimeStudyM4Links(file.id, file.timeStudy.rows, file.steps);
+    if (!originalValidation.ok || !originalValidation.valid) {
+      return { ok: false, error: originalValidation.errors?.join('; ') || 'Validation failed for existing links' };
+    }
+
+    let candidateRows: TimeStudyRow[];
+    let candidateStudy: TimeStudy;
+    let candidateSteps: ChartStep[];
+
+    if (!insertion) {
+      if (row.operator === targetOperator && step.operator === targetOperator) {
+        return { ok: true };
+      }
+      candidateRows = file.timeStudy.rows.map(r =>
+        r.id === rowId ? { ...r, operator: targetOperator as OperatorType } : r
+      );
+      candidateStudy = {
+        ...file.timeStudy,
+        rows: candidateRows,
+      };
+      candidateSteps = file.steps.map(st =>
+        st.id === step.id ? { ...st, operator: targetOperator as OperatorType } : st
+      );
+    } else {
+      const planRes = planYamazumiInsertion(file.timeStudy, {
+        rowId,
+        targetOperator: targetOperator as OperatorType,
+        insertion,
+      });
+      if (!planRes.ok) {
+        return { ok: false, error: planRes.error };
+      }
+      const effectiveAnchorId = planRes.anchorRowId || insertion.anchorRowId;
+      if (effectiveAnchorId && !insertion.anchorRowId) {
+        const matchingAnchorRows = file.timeStudy.rows.filter(r => Boolean(r && r.id === effectiveAnchorId));
+        if (matchingAnchorRows.length !== 1) {
+          return { ok: false, error: matchingAnchorRows.length === 0 ? 'Anchor row not found' : 'Ambiguous anchor row ID' };
+        }
+        const anchorRow = matchingAnchorRows[0];
+        if (!anchorRow.m4Link || !anchorRow.m4Link.stepId) {
+          return { ok: false, error: 'Anchor row is missing durable link to step' };
+        }
+        if (anchorRow.m4Link.fileId && anchorRow.m4Link.fileId !== fileId) {
+          return { ok: false, error: 'Anchor row link belongs to a foreign file' };
+        }
+        const matchingAnchorSteps = file.steps.filter(st => Boolean(st && st.id === anchorRow.m4Link!.stepId));
+        if (matchingAnchorSteps.length !== 1) {
+          return { ok: false, error: matchingAnchorSteps.length === 0 ? 'Anchor step not found' : 'Ambiguous anchor step ID' };
+        }
+        const anchorStep = matchingAnchorSteps[0];
+        if (!ALL_WORKERS.includes(anchorRow.operator as OperatorType) || !ALL_WORKERS.includes(anchorStep.operator as OperatorType)) {
+          return { ok: false, error: 'Ineligible worker or machine endpoint' };
+        }
+        if (anchorRow.operator !== anchorStep.operator) {
+          return { ok: false, error: 'Anchor row and step operator mismatch' };
+        }
+      }
+      if (!planRes.changed && (!effectiveAnchorId || effectiveAnchorId === rowId)) {
+        return { ok: true };
+      }
+      candidateStudy = planRes.study;
+      candidateRows = planRes.study.rows;
+
+      const remainingSteps = file.steps.filter(st => st.id !== step.id);
+      const updatedStep: ChartStep = { ...step, operator: targetOperator as OperatorType };
+      const effectiveAnchorRow = effectiveAnchorId ? file.timeStudy.rows.find(r => r && r.id === effectiveAnchorId) : undefined;
+      const anchorStepId = effectiveAnchorRow?.m4Link?.stepId;
+      const anchorIdx = anchorStepId ? remainingSteps.findIndex(st => st.id === anchorStepId) : -1;
+
+      if (anchorIdx === -1) {
+        candidateSteps = [...remainingSteps, updatedStep];
+      } else if (insertion.position === 'before' || insertion.position === 'head') {
+        candidateSteps = [
+          ...remainingSteps.slice(0, anchorIdx),
+          updatedStep,
+          ...remainingSteps.slice(anchorIdx),
+        ];
+      } else {
+        candidateSteps = [
+          ...remainingSteps.slice(0, anchorIdx + 1),
+          updatedStep,
+          ...remainingSteps.slice(anchorIdx + 1),
+        ];
+      }
+      if (!planRes.changed && candidateSteps.every((item, index) => item.id === file.steps[index].id)) {
+        return { ok: true };
+      }
+    }
+
+    if (insertion) {
+      candidateRows = candidateRows.map((r, idx) => ({
+        ...r,
+        seq: idx + 1,
+      }));
+      candidateSteps = candidateSteps.map((st, idx) => ({
+        ...st,
+        no: idx + 1,
+      }));
+    }
+    candidateStudy = {
+      ...candidateStudy,
+      rows: candidateRows,
+    };
+
+    const validation = validateTimeStudyM4Links(file.id, candidateRows, candidateSteps);
+    if (!validation.ok || !validation.valid) {
+      return { ok: false, error: validation.errors?.join('; ') || 'Validation failed for candidate move' };
+    }
+
+    const getPreds = (steps: ChartStep[]) => {
+      const preds = new Map<string, string | null>();
+      let lastNonMc: string | null = null;
+      for (const st of steps) {
+        if (st.operator === 'Auto M/C') {
+          preds.set(st.id, lastNonMc);
+        } else {
+          lastNonMc = st.id;
+        }
+      }
+      return preds;
+    };
+    const origPreds = getPreds(file.steps);
+    const candPreds = getPreds(candidateSteps);
+    for (const [mcId, origPred] of origPreds.entries()) {
+      if (candPreds.get(mcId) !== origPred) {
+        return { ok: false, error: 'Auto M/C predecessor changed' };
+      }
+    }
+
+    if (insertion) {
+      const pinnedOverlaps = (steps: ChartStep[]) => {
+        const overlaps = new Map<string, number>();
+        const actorLastEnd = new Map<string, number>();
+        let lastOperatorEnd = 0;
+        for (const item of getCalculatedSteps(steps)) {
+          const isMachine = item.operator === 'Auto M/C';
+          const chainStart = isMachine ? lastOperatorEnd : (actorLastEnd.get(item.operator) ?? 0);
+          if (item.startTime && chainStart > item.startTime) {
+            overlaps.set(item.id, chainStart - item.startTime);
+          }
+          if (item.calcDuration > 0) actorLastEnd.set(item.operator, item.calcEnd);
+          if (!isMachine) lastOperatorEnd = item.calcEnd;
+        }
+        return overlaps;
+      };
+      const previous = pinnedOverlaps(file.steps);
+      if ([...pinnedOverlaps(candidateSteps)].some(([id, overlap]) => overlap > (previous.get(id) ?? 0))) {
+        return { ok: false, error: 'Pinned start conflicts with actor chain' };
+      }
+    }
+
+    const nextCycleTime = recalcCycleTime(candidateSteps);
+    // Consecutive edits can occur in the same millisecond.
+    const previousMs = Date.parse(expectedUpdatedAt);
+    const nextUpdatedAt = new Date(Math.max(Date.now(), Number.isFinite(previousMs) ? previousMs + 1 : 0)).toISOString();
+    let committed = false;
+    set(state => {
+      if (insertion && state.syncStatus === 'syncing') return state;
+      if (!state.activeFileId || state.activeFileId !== fileId) return state;
+      const matchFiles = state.files.filter(f => f.id === fileId);
+      if (matchFiles.length !== 1) return state;
+      const curFile = matchFiles[0];
+      // Store updates replace the file. This also detects a same-version replacement.
+      if (curFile !== file || (curFile as { _loaded?: boolean })._loaded === false ||
+          curFile.lockedAt || curFile.updatedAt !== expectedUpdatedAt) return state;
+      const nextFiles = state.files.map(f => {
+        if (f.id !== fileId) return f;
+        return {
+          ...f,
+          steps: candidateSteps,
+          header: {
+            ...f.header,
+            cycleTime: nextCycleTime,
+          },
+          timeStudy: candidateStudy,
+          updatedAt: nextUpdatedAt,
+        };
+      });
+      const nextState = { ...state, files: nextFiles };
+      persistLocal(nextState);
+      committed = true;
+      return nextState;
+    });
+    return committed ? { ok: true } : { ok: false, error: 'Chart changed before the move was saved' };
+  },
+
   patchTimeStudyRow(rowId, patch) {
     set(s => {
       if (!s.activeFileId) return s;
@@ -931,13 +1371,21 @@ export const useChartStore = create<ChartState>((set, get) => ({
     if (!file?.timeStudy) return 0;
 
     const steps = stepsFromTimeStudy(file.timeStudy, basis, uuidv4);
+    // Replacing the steps invalidates their old IDs.
+    const timeStudy = {
+      ...file.timeStudy,
+      rows: file.timeStudy.rows.map(({ m4Link: _oldLink, ...row }) => {
+        void _oldLink;
+        return row;
+      }),
+    };
     const cycleTime = recalcCycleTime(steps);
     set(s => {
       const next = {
         ...s,
         files: s.files.map(f =>
           f.id === s.activeFileId
-            ? { ...f, steps, header: { ...f.header, cycleTime }, updatedAt: new Date().toISOString() }
+            ? { ...f, steps, timeStudy, header: { ...f.header, cycleTime }, updatedAt: new Date().toISOString() }
             : f
         ),
       };
@@ -1067,6 +1515,15 @@ export const useChartStore = create<ChartState>((set, get) => ({
       if (!s.activeFileId) return s;
       const file = s.files.find(f => f.id === s.activeFileId)!;
       const updatedSteps = file.steps.filter(step => step.id !== id).map((step, i) => ({ ...step, no: i + 1 }));
+      const timeStudy = file.timeStudy && {
+        ...file.timeStudy,
+        rows: file.timeStudy.rows.map(row => {
+          if (row.m4Link?.stepId !== id) return row;
+          const { m4Link: _deletedLink, ...fields } = row;
+          void _deletedLink;
+          return fields;
+        }),
+      };
       const cycleTime = recalcCycleTime(updatedSteps);
       const next = {
         ...s,
@@ -1075,6 +1532,7 @@ export const useChartStore = create<ChartState>((set, get) => ({
             ? {
                 ...f,
                 steps: updatedSteps,
+                ...(timeStudy ? { timeStudy } : {}),
                 header: { ...f.header, cycleTime },
                 updatedAt: new Date().toISOString()
               }
